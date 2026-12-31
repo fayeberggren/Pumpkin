@@ -463,3 +463,100 @@ async fn wind_burst_explosion_uses_large_gust_particle_and_immune_block_resistan
     world.level.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn frustum_packet_exposure_matches_vanilla_clip_exhaustively()
+-> Result<(), Box<dyn std::error::Error>> {
+    use pumpkin_util::math::vector2::Vector2;
+    let folder = tempfile::tempdir()?;
+    let world = crate::entity::ai::test_support::world(&folder);
+    for cx in -3..=3 {
+        for cz in -3..=3 {
+            world.level.loaded_chunks.insert(
+                Vector2::new(cx, cz),
+                pumpkin_world::chunk::ChunkData::empty_sync(cx, cz),
+            );
+        }
+    }
+    // Sparse pillars, floating blocks, diagonal walls, slabs, stairs, and glass panes.
+    let palette = [
+        Block::AIR.default_state.id,
+        Block::AIR.default_state.id,
+        Block::AIR.default_state.id,
+        Block::AIR.default_state.id,
+        Block::AIR.default_state.id,
+        Block::AIR.default_state.id,
+        Block::STONE.default_state.id,
+        Block::OBSIDIAN.default_state.id,
+        Block::OAK_SLAB.default_state.id,
+        Block::OAK_STAIRS.default_state.id,
+    ];
+    let mut seed = 0xDEAD_BEEF_CAFE_BABEu64;
+    let mut next = move || {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as u32
+    };
+    for x in -10..10 {
+        for y in 56..76 {
+            for z in -10..10 {
+                let st = palette[next() as usize % palette.len()];
+                if st != Block::AIR.default_state.id {
+                    world.set_block_state(&BlockPos::new(x, y, z), st, BlockFlags::FORCE_STATE);
+                }
+            }
+        }
+    }
+
+    let centers = [
+        Vector3::new(0.0, 64.0, 0.0),
+        Vector3::new(0.5, 65.06125, 0.5),
+        Vector3::new(-2.000_000_1, 66.0, 3.999_999_9),
+        Vector3::new(1.37, 63.81, -2.52),
+    ];
+    let entity_types = [
+        &pumpkin_data::entity::EntityType::ZOMBIE,
+        &pumpkin_data::entity::EntityType::TNT,
+        &pumpkin_data::entity::EntityType::ITEM,
+        &pumpkin_data::entity::EntityType::ARROW,
+        &pumpkin_data::entity::EntityType::GHAST,
+    ];
+    for center in centers {
+        let mut chunks = super::ExplosionChunks::around(&world, center, 17.0);
+        chunks.ensure_exposure_oracle();
+        for entity_type in entity_types {
+            for idx in 0..80 {
+                let at = if idx < 16 {
+                    // Exact integer and near-boundary coordinates to stress grazing rays.
+                    Vector3::new(
+                        f64::from((idx as i32 % 4) * 3 - 5),
+                        f64::from(60 + (idx as i32 / 4) * 2),
+                        f64::from(((idx as i32 * 3) % 5) * 2 - 4),
+                    )
+                } else {
+                    Vector3::new(
+                        f64::from(next() % 1400) / 100.0 - 7.0,
+                        f64::from(next() % 1400) / 100.0 + 58.0,
+                        f64::from(next() % 1400) / 100.0 - 7.0,
+                    )
+                };
+                let body = crate::entity::Entity::new(world.clone(), at, entity_type);
+                let bbox = body.bounding_box.load();
+                let fast = chunks.calculate_exposure_flat(&center, &bbox);
+                let reference = Explosion::calculate_exposure(&center, &body, &*world);
+                assert_eq!(
+                    fast.to_bits(),
+                    reference.to_bits(),
+                    "mismatch for {:?} at {:?} from {:?}: fast={fast} ref={reference}",
+                    entity_type.id,
+                    at,
+                    center
+                );
+            }
+        }
+    }
+
+    world.level.shutdown().await;
+    Ok(())
+}

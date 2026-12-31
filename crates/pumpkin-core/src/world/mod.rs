@@ -5764,6 +5764,7 @@ impl World {
             return false;
         }
         entity.on_remove(reason);
+        base_entity.velocity.detach_on_remove();
         base_entity.removed.store(true, Ordering::Release);
 
         if let Some(vehicle) = base_entity.get_vehicle() {
@@ -6018,6 +6019,7 @@ impl World {
                 .compare_exchange(None, Some(RemovalReason::UnloadedToChunk))
                 .is_ok()
             {
+                base.velocity.detach_on_remove();
                 base.removed.store(true, Ordering::Release);
             }
             self.entity_tracker.remove_entity(entity.as_ref(), self);

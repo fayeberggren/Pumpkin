@@ -102,19 +102,45 @@ static RAY_STEPS_SOA: LazyLock<RayStepsSoa> = LazyLock::new(|| {
     }
 });
 
+/// Precomputed per-8-ray-group `[min_step, max_step]` direction bounds for exact empty-cone pruning.
+static RAY_GROUP_BOUNDS: LazyLock<[([f64; 3], [f64; 3]); 1352 / 8]> = LazyLock::new(|| {
+    let soa = &*RAY_STEPS_SOA;
+    let mut bounds = [([0.0; 3], [0.0; 3]); 1352 / 8];
+    for (group, slot) in bounds.iter_mut().enumerate() {
+        let base = group * 8;
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for lane in 0..8 {
+            let x = soa.x[base + lane];
+            let y = soa.y[base + lane];
+            let z = soa.z[base + lane];
+            lo[0] = lo[0].min(x);
+            lo[1] = lo[1].min(y);
+            lo[2] = lo[2].min(z);
+            hi[0] = hi[0].max(x);
+            hi[1] = hi[1].max(y);
+            hi[2] = hi[2].max(z);
+        }
+        *slot = (lo, hi);
+    }
+    bounds
+});
+
 vectorised! {
-    /// 8-wide (`169 * 8 = 1352`) flat-grid ray march matching scalar IEEE-754 step math.
+    /// 8-wide (`169 * 8 = 1352`) flat-grid ray march matching scalar IEEE-754 step math,
+    /// with exact 169-cone empty-air pruning via `non_air_rows` / `non_air_y_mask`.
     fn ray_march_flat_8x(
         pos: Vector3<f64>,
-        grid: (&[BlockStateId], [i32; 3], usize),
+        grid: (&[BlockStateId], &[u64], u64, [i32; 3], usize),
         center: (BlockPos, f32),
         added_bits: &mut [u64],
         cost_table: &[f32],
         ray_h: &[f32; 1352],
         positions: &mut Vec<BlockPos>,
     ) {
-        let (states, [ox, oy, oz], side_usize) = grid;
+        let (states, non_air_rows, non_air_y_mask, [ox, oy, oz], side_usize) = grid;
         let (center_pos, center_cost) = center;
+        let side_i32 = side_usize as i32;
         let center_idx = (((center_pos.0.y - oy) as usize * side_usize
             + (center_pos.0.z - oz) as usize)
             * side_usize)
@@ -122,11 +148,76 @@ vectorised! {
         let mut center_added = false;
 
         let soa = &*RAY_STEPS_SOA;
+        let group_bounds = &*RAY_GROUP_BOUNDS;
         let center_is_finite = center_cost.is_finite();
         let center_not_nan = !center_cost.is_nan();
 
-        for group in 0..(1352 / 8) {
+        for (group, &(lo, hi)) in group_bounds.iter().enumerate() {
             let base = group * 8;
+            // Exact 169-cone empty-air pruning when center is air: if the conservative reach AABB
+            // of all 8 rays in this group contains zero non-air voxels, skip all 8 rays.
+            if !center_not_nan {
+                let mut max_h = 0.0f32;
+                for lane in 0..8 {
+                    let hl = ray_h[base + lane];
+                    if hl > max_h {
+                        max_h = hl;
+                    }
+                }
+                if max_h <= RAY_STEP_DECAY {
+                    continue;
+                }
+                let max_steps = (f64::from(max_h) / f64::from(RAY_STEP_DECAY)).ceil() + 1.0;
+                let ly0 = (simd_floor_i32::<HW_FLOOR>(pos.y + (lo[1] * max_steps).min(0.0) - 1.0e-4)
+                    - oy)
+                    .clamp(0, side_i32 - 1) as usize;
+                let ly1 = (simd_floor_i32::<HW_FLOOR>(pos.y + (hi[1] * max_steps).max(0.0) + 1.0e-4)
+                    - oy)
+                    .clamp(0, side_i32 - 1) as usize;
+                let y_span = ly1 - ly0 + 1;
+                let y_mask = if y_span >= 64 {
+                    u64::MAX
+                } else {
+                    ((1u64 << y_span) - 1) << ly0
+                };
+                let mut y_bits = non_air_y_mask & y_mask;
+                if y_bits == 0 {
+                    continue;
+                }
+                let lx0 = (simd_floor_i32::<HW_FLOOR>(pos.x + (lo[0] * max_steps).min(0.0) - 1.0e-4)
+                    - ox)
+                    .clamp(0, side_i32 - 1) as usize;
+                let lx1 = (simd_floor_i32::<HW_FLOOR>(pos.x + (hi[0] * max_steps).max(0.0) + 1.0e-4)
+                    - ox)
+                    .clamp(0, side_i32 - 1) as usize;
+                let lz0 = (simd_floor_i32::<HW_FLOOR>(pos.z + (lo[2] * max_steps).min(0.0) - 1.0e-4)
+                    - oz)
+                    .clamp(0, side_i32 - 1) as usize;
+                let lz1 = (simd_floor_i32::<HW_FLOOR>(pos.z + (hi[2] * max_steps).max(0.0) + 1.0e-4)
+                    - oz)
+                    .clamp(0, side_i32 - 1) as usize;
+                let x_span = lx1 - lx0 + 1;
+                let x_mask = if x_span >= 64 {
+                    u64::MAX
+                } else {
+                    ((1u64 << x_span) - 1) << lx0
+                };
+                let mut any_non_air = false;
+                'cone_scan: while y_bits != 0 {
+                    let ly = y_bits.trailing_zeros() as usize;
+                    y_bits &= y_bits - 1;
+                    let y_off = ly * side_usize;
+                    for lz in lz0..=lz1 {
+                        if (non_air_rows[y_off + lz] & x_mask) != 0 {
+                            any_non_air = true;
+                            break 'cone_scan;
+                        }
+                    }
+                }
+                if !any_non_air {
+                    continue;
+                }
+            }
             let sx = [
                 soa.x[base],
                 soa.x[base + 1],
@@ -796,6 +887,8 @@ impl<'a> Explosion<'a> {
         }
 
         let states = grid.states;
+        let non_air_rows = grid.non_air_rows;
+        let non_air_y_mask = grid.non_air_y_mask;
         let added_bits = grid.added_bits;
         let mut ray_h = [0.0f32; 1352];
         for slot in &mut ray_h {
@@ -804,7 +897,13 @@ impl<'a> Explosion<'a> {
         let mut positions = Vec::with_capacity(128);
         ray_march_flat_8x(
             self.pos,
-            (states, [ox, oy, oz], side_usize),
+            (
+                states,
+                non_air_rows,
+                non_air_y_mask,
+                [ox, oy, oz],
+                side_usize,
+            ),
             (center_pos, center_cost),
             added_bits,
             cost_table,
@@ -883,7 +982,11 @@ impl<'a> Explosion<'a> {
 
         let (entities, players) =
             world.get_all_for_explosion(&search_box, self.pos, radius_sq_reject);
-        if entities.is_empty() && players.is_empty() {
+        let entities_empty = match &entities {
+            crate::world::entities::ExplosionEntities::Flat(v) => v.is_empty(),
+            crate::world::entities::ExplosionEntities::Clustered(c) => c.push_groups.is_empty(),
+        };
+        if entities_empty && players.is_empty() {
             return;
         }
 
@@ -908,8 +1011,162 @@ impl<'a> Explosion<'a> {
                 .scoreboard_has_teams
                 .load(std::sync::atomic::Ordering::Relaxed);
 
+        // Fast O(groups) path when all non-player entities are static push-only stacks:
+        // computes exposure once per cluster and coalesces impulses into a bit-exact batch.
+        if is_default_calc
+            && let crate::world::entities::ExplosionEntities::Clustered(cluster) = &entities
+        {
+            let source_live_push_only = self
+                .source
+                .is_some_and(|s| !s.get_entity().is_removed() && s.is_explosion_push_only());
+            let bounds_ok = world.entity_index.bounds_change_gen() == cluster.bounds_gen;
+            for group in &cluster.push_groups {
+                let dist_sq = group.pos.squared_distance_to_vec(&self.pos);
+                if dist_sq > radius_sq_reject {
+                    continue;
+                }
+                let distance = dist_sq.sqrt() / radius;
+                if distance > 1.0 {
+                    continue;
+                }
+                let exposure = self.resolve_entity_exposure(
+                    &group.bbox,
+                    group.bbox_bits,
+                    blocks,
+                    &mut last_exposure,
+                ) as f64;
+                let dir_pos = if group.entity_type == &EntityType::TNT {
+                    group.pos
+                } else {
+                    group.eye_pos
+                };
+                let knockback = (dir_pos - self.pos).normalize() * ((1.0 - distance) * exposure);
+
+                if bounds_ok
+                    && !source_live_push_only
+                    && group.members.len() >= 8
+                    && !group.batch.is_sealed()
+                {
+                    if group
+                        .batch_attached
+                        .compare_exchange(
+                            false,
+                            true,
+                            std::sync::atomic::Ordering::AcqRel,
+                            std::sync::atomic::Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        for member in &group.members {
+                            let entity = member.get_entity();
+                            if entity.is_removed() || source_entity_id == Some(entity.entity_id) {
+                                continue;
+                            }
+                            crate::world::entities::entity_islands::check_reached(entity.entity_id);
+                            entity.velocity.attach_impulse_batch(group.batch.clone());
+                            if !entity
+                                .velocity_dirty
+                                .load(std::sync::atomic::Ordering::Relaxed)
+                            {
+                                entity
+                                    .velocity_dirty
+                                    .store(true, std::sync::atomic::Ordering::Release);
+                            }
+                        }
+                    } else if cfg!(debug_assertions) {
+                        for member in &group.members {
+                            let entity = member.get_entity();
+                            if !entity.is_removed() && source_entity_id != Some(entity.entity_id) {
+                                crate::world::entities::entity_islands::check_reached(
+                                    entity.entity_id,
+                                );
+                            }
+                        }
+                    }
+                    group.batch.push_impulse(knockback);
+                } else {
+                    for member in &group.members {
+                        let entity = member.get_entity();
+                        if entity.is_removed() || source_entity_id == Some(entity.entity_id) {
+                            continue;
+                        }
+                        crate::world::entities::entity_islands::check_reached(entity.entity_id);
+                        apply_push_only(member.as_ref(), knockback);
+                    }
+                }
+            }
+
+            for player in &players {
+                let entity_base: &dyn EntityBase = player.as_ref();
+                let entity = entity_base.get_entity();
+                if entity.is_removed() || source_entity_id == Some(entity.entity_id) {
+                    continue;
+                }
+                let pos = entity.pos.load();
+                let dist_sq = pos.squared_distance_to_vec(&self.pos);
+                if dist_sq > radius_sq_reject {
+                    continue;
+                }
+                crate::world::entities::entity_islands::check_reached(entity.entity_id);
+                if entity_base.ignore_explosion(self, world) || entity_base.is_spectator() {
+                    continue;
+                }
+                let distance = dist_sq.sqrt() / radius;
+                if distance > 1.0 {
+                    continue;
+                }
+                let should_damage = calc.should_damage_entity(self, entity_base);
+                let knockback_multiplier = calc.get_knockback_multiplier(entity_base) as f64;
+                let exposure = if !should_damage && knockback_multiplier == 0.0 {
+                    0.0
+                } else {
+                    let cur_block_gen = world
+                        .block_change_gen
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    if cur_block_gen != observed_block_gen {
+                        observed_block_gen = cur_block_gen;
+                        if blocks.sync_with_world() {
+                            last_exposure = None;
+                        }
+                        blocks.prepare_exposure_cache();
+                    }
+                    let bbox = entity.bounding_box.load();
+                    self.resolve_entity_exposure(
+                        &bbox,
+                        bbox_to_bits(&bbox),
+                        blocks,
+                        &mut last_exposure,
+                    ) as f64
+                };
+                self.apply_stateful_entity(
+                    entity_base,
+                    pos,
+                    distance,
+                    exposure,
+                    calc,
+                    should_damage,
+                    knockback_multiplier,
+                    check_teams,
+                );
+            }
+            return;
+        }
+
+        let flat_fallback: Vec<Arc<dyn EntityBase>>;
+        let entity_slice: &[Arc<dyn EntityBase>] = match &entities {
+            crate::world::entities::ExplosionEntities::Flat(v) => v.as_slice(),
+            crate::world::entities::ExplosionEntities::Clustered(c) => {
+                flat_fallback = c
+                    .push_groups
+                    .iter()
+                    .flat_map(|g| g.members.iter().cloned())
+                    .collect();
+                &flat_fallback
+            }
+        };
+
         let player_refs = players.iter().map(|p| p.as_ref() as &dyn EntityBase);
-        for entity_base in entities.iter().map(Arc::as_ref).chain(player_refs) {
+        for entity_base in entity_slice.iter().map(Arc::as_ref).chain(player_refs) {
             let entity = entity_base.get_entity();
             if entity.is_removed() {
                 continue;

@@ -222,6 +222,8 @@ pub(super) struct BlockCache {
     has_colliders: bool,
     states: Vec<BlockStateId>,
     collider_class: Vec<u8>,
+    non_air_rows: Vec<u64>,
+    non_air_y_mask: u64,
     solid_rows: Vec<u64>,
     full_rows: Vec<u64>,
     brick_origin: [i32; 3],
@@ -308,6 +310,8 @@ impl BlockCache {
             has_colliders: false,
             states: Vec::new(),
             collider_class: Vec::new(),
+            non_air_rows: Vec::new(),
+            non_air_y_mask: 0,
             solid_rows: Vec::new(),
             full_rows: Vec::new(),
             brick_origin: [0; 3],
@@ -359,6 +363,7 @@ impl BlockCache {
                 cache.ray_costs.resize(needed, 0.0);
             }
             if cache.solid_rows.len() < row_count {
+                cache.non_air_rows.resize(row_count, 0);
                 cache.solid_rows.resize(row_count, 0);
                 cache.full_rows.resize(row_count, 0);
             }
@@ -443,6 +448,8 @@ pub(super) struct FlatVoxelGrid<'a> {
     pub(super) origin: [i32; 3],
     pub(super) side: i32,
     pub(super) states: &'a [BlockStateId],
+    pub(super) non_air_rows: &'a [u64],
+    pub(super) non_air_y_mask: u64,
     pub(super) added_bits: &'a mut [u64],
 }
 
@@ -540,7 +547,10 @@ impl<'w> ExplosionChunks<'w> {
         }
         let side = cache.side;
         let total = (side * side * side) as usize;
+        let rows = (side * side) as usize;
         cache.states[..total].fill(BlockStateId::AIR);
+        cache.non_air_rows[..rows].fill(0);
+        cache.non_air_y_mask = 0;
 
         if !self.all_sections_air {
             let [ox, oy, oz] = cache.origin;
@@ -607,20 +617,49 @@ impl<'w> ExplosionChunks<'w> {
         let x_off = (min[0] - ox) as usize;
         let rx_start = (min[0] & 15) as usize;
 
+        let x_row_full_mask = if x_len == 64 {
+            u64::MAX
+        } else {
+            ((1u64 << x_len) - 1) << x_off
+        };
+
         for (offset, section) in sections[range].iter().enumerate() {
             if matches!(section, PalettedContainer::Homogeneous(id) if *id == BlockStateId::AIR) {
                 continue;
             }
+            let is_homogeneous_non_air = matches!(section, PalettedContainer::Homogeneous(_));
             let sec_base_y = section_min_y + ((start_sec + offset) * BlockPalette::SIZE) as i32;
             let y0 = sec_base_y.max(min[1]);
             let y1 = (sec_base_y + BlockPalette::SIZE as i32 - 1).min(max[1]);
             for y in y0..=y1 {
                 let ry = (y - sec_base_y) as usize;
-                let cy_off = (y - oy) as usize * side;
+                let ly = (y - oy) as usize;
+                let cy_off = ly * side;
+                let mut y_has_non_air = false;
                 for z in min[2]..=max[2] {
                     let rz = (z & 15) as usize;
-                    let start = (cy_off + (z - oz) as usize) * side + x_off;
-                    section.copy_x_row(rx_start, ry, rz, &mut cache.states[start..start + x_len]);
+                    let row_idx = cy_off + (z - oz) as usize;
+                    let start = row_idx * side + x_off;
+                    let slice = &mut cache.states[start..start + x_len];
+                    section.copy_x_row(rx_start, ry, rz, slice);
+                    if is_homogeneous_non_air {
+                        cache.non_air_rows[row_idx] |= x_row_full_mask;
+                        y_has_non_air = true;
+                    } else {
+                        let mut bits = 0u64;
+                        for (dx, &st) in slice.iter().enumerate() {
+                            if st != BlockStateId::AIR {
+                                bits |= 1u64 << (x_off + dx);
+                            }
+                        }
+                        if bits != 0 {
+                            cache.non_air_rows[row_idx] |= bits;
+                            y_has_non_air = true;
+                        }
+                    }
+                }
+                if y_has_non_air {
+                    cache.non_air_y_mask |= 1u64 << ly;
                 }
             }
         }
@@ -734,6 +773,8 @@ impl<'w> ExplosionChunks<'w> {
             origin: cache.origin,
             side,
             states: &cache.states[..total],
+            non_air_rows: &cache.non_air_rows[..(side * side) as usize],
+            non_air_y_mask: cache.non_air_y_mask,
             added_bits: &mut cache.added_bits[..words],
         })
     }
@@ -955,6 +996,20 @@ impl<'w> ExplosionChunks<'w> {
         let span_z = bbox.max.z - bbox.min.z;
 
         let brick_cache = interior_cache.filter(|c| c.bricks_ready);
+        if let Some(cache) = brick_cache
+            && bbox.max.x >= bbox.min.x
+            && bbox.max.y >= bbox.min.y
+            && bbox.max.z >= bbox.min.z
+            && let Some(exposure) = self.calculate_exposure_frustum_packet(
+                cache,
+                explosion_pos,
+                bbox,
+                [step_x, step_y, step_z],
+                [offset_x, offset_z],
+            )
+        {
+            return exposure;
+        }
         let mut k = 0.0;
         while k <= 1.0 {
             let px = bbox.min.x + span_x * k + offset_x;
@@ -991,6 +1046,160 @@ impl<'w> ExplosionChunks<'w> {
             return 0.0;
         }
         visible_points as f32 / total_points as f32
+    }
+
+    /// Exact 3D frustum-to-voxel-list exposure solver.
+    /// Sweeps `Conv({explosion_pos} U sample_box)` slice-by-slice along the dominant axis over
+    /// `solid_rows` to collect every solid voxel the ray bundle can touch:
+    /// - 0 solid voxels -> provably `1.0` (handles diagonal clear corridors where AABB fails).
+    /// - 1..=4 `FullCube` voxels -> optional convex-umbra `0.0` check, then direct analytical
+    ///   slab tests against the small candidate list with zero DDA loops (only grazing rays
+    ///   within `EPS` of a cube face/edge fall back to exact DDA).
+    ///
+    /// Returns `None` if any candidate is a complex collider or >4 solid voxels overlap the frustum.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "frustum slice collection, convex umbra check, and analytical slab packet share local bounds"
+    )]
+    fn calculate_exposure_frustum_packet(
+        &self,
+        cache: &BlockCache,
+        explosion_pos: &Vector3<f64>,
+        bbox: &BoundingBox,
+        steps: [f64; 3],
+        offsets: [f64; 2],
+    ) -> Option<f32> {
+        const MAX_CANDIDATES: usize = 4;
+        let [step_x, step_y, step_z] = steps;
+        let [offset_x, offset_z] = offsets;
+
+        let p = [explosion_pos.x, explosion_pos.y, explosion_pos.z];
+        let s_min = [bbox.min.x + offset_x, bbox.min.y, bbox.min.z + offset_z];
+        let s_max = [bbox.max.x + offset_x, bbox.max.y, bbox.max.z + offset_z];
+
+        let max_sep = [
+            (s_min[0] - p[0]).abs().max((s_max[0] - p[0]).abs()),
+            (s_min[1] - p[1]).abs().max((s_max[1] - p[1]).abs()),
+            (s_min[2] - p[2]).abs().max((s_max[2] - p[2]).abs()),
+        ];
+        let max_dist = max_sep[0].max(max_sep[1]).max(max_sep[2]);
+        // Must strictly exceed `traverse_blocks`'s `-1e-7 * |to - from|` endpoint lerp margin.
+        let eps = 1.0e-5f64.max(1.0e-6 * max_dist);
+
+        let mut candidates = [[0i32; 3]; MAX_CANDIDATES];
+        let count =
+            collect_frustum_full_cubes(cache, p, s_min, s_max, max_sep, eps, &mut candidates)?;
+
+        if count == 0 {
+            return Some(1.0);
+        }
+
+        // Convex umbra check: if `explosion_pos` is strictly outside `sample_box` and a single
+        // `FullCube` strictly blocks all 8 vertices of `sample_box`, projective convexity proves
+        // every interior sample point is also strictly blocked.
+        let separated = (0..3).any(|a| p[a] < s_min[a] - 1.0e-2 || p[a] > s_max[a] + 1.0e-2);
+        if separated {
+            let check_n = count.min(4);
+            let corners = [
+                Vector3::new(s_min[0], s_min[1], s_min[2]),
+                Vector3::new(s_max[0], s_min[1], s_min[2]),
+                Vector3::new(s_min[0], s_max[1], s_min[2]),
+                Vector3::new(s_max[0], s_max[1], s_min[2]),
+                Vector3::new(s_min[0], s_min[1], s_max[2]),
+                Vector3::new(s_max[0], s_min[1], s_max[2]),
+                Vector3::new(s_min[0], s_max[1], s_max[2]),
+                Vector3::new(s_max[0], s_max[1], s_max[2]),
+            ];
+            for &[bx, by, bz] in &candidates[..check_n] {
+                let all_blocked = corners.iter().all(|&corner| {
+                    let delta = *explosion_pos - corner;
+                    delta.length_squared() >= 1.0e-5
+                        && strict_unit_cube_hit_eps(
+                            corner,
+                            make_slab_params(corner, delta),
+                            bx,
+                            by,
+                            bz,
+                            eps,
+                        )
+                });
+                if all_blocked {
+                    return Some(0.0);
+                }
+            }
+        }
+
+        let span_x = bbox.max.x - bbox.min.x;
+        let span_y = bbox.max.y - bbox.min.y;
+        let span_z = bbox.max.z - bbox.min.z;
+        let mut visible_points = 0u32;
+        let mut total_points = 0u32;
+        let mut last_hit_cube: Option<[i32; 3]> = None;
+
+        let cands = &candidates[..count];
+        let mut k = 0.0;
+        while k <= 1.0 {
+            let px = bbox.min.x + span_x * k + offset_x;
+            let mut l = 0.0;
+            while l <= 1.0 {
+                let py = bbox.min.y + span_y * l;
+                let mut m = 0.0;
+                while m <= 1.0 {
+                    let pz = bbox.min.z + span_z * m + offset_z;
+                    let from = Vector3::new(px, py, pz);
+                    let delta = *explosion_pos - from;
+                    let blocked = if delta.length_squared() < 1.0e-7 {
+                        false
+                    } else {
+                        let slab = make_slab_params(from, delta);
+                        let mut strict = false;
+                        let mut grazing = false;
+                        for &[bx, by, bz] in cands {
+                            match slab_hit_strict_or_loose(
+                                from,
+                                *explosion_pos,
+                                slab,
+                                bx,
+                                by,
+                                bz,
+                                eps,
+                            ) {
+                                CubeHit::Strict => {
+                                    strict = true;
+                                    break;
+                                }
+                                CubeHit::Grazing => grazing = true,
+                                CubeHit::Clear => {}
+                            }
+                        }
+                        if strict {
+                            true
+                        } else if !grazing {
+                            false
+                        } else {
+                            self.ray_blocked_interior_bricks(
+                                cache,
+                                from,
+                                *explosion_pos,
+                                &mut last_hit_cube,
+                            )
+                        }
+                    };
+                    if !blocked {
+                        visible_points += 1;
+                    }
+                    total_points += 1;
+                    m += step_z;
+                }
+                l += step_y;
+            }
+            k += step_x;
+        }
+
+        if total_points == 0 {
+            return Some(0.0);
+        }
+        Some(visible_points as f32 / total_points as f32)
     }
 
     #[inline]
@@ -1239,7 +1448,18 @@ fn unit_cube_hit(from: Vector3<f64>, slab: SlabParams, bx: i32, by: i32, bz: i32
 /// when the ray strictly penetrates the cube's interior with positive chord length.
 #[inline]
 fn strict_unit_cube_hit(from: Vector3<f64>, slab: SlabParams, bx: i32, by: i32, bz: i32) -> bool {
-    const EPS: f64 = 1.0e-5;
+    strict_unit_cube_hit_eps(from, slab, bx, by, bz, 1.0e-5)
+}
+
+#[inline]
+fn strict_unit_cube_hit_eps(
+    from: Vector3<f64>,
+    slab: SlabParams,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    eps: f64,
+) -> bool {
     let (probe, inv_x, inv_y, inv_z) = slab;
     let min_x = f64::from(bx);
     let min_y = f64::from(by);
@@ -1247,18 +1467,18 @@ fn strict_unit_cube_hit(from: Vector3<f64>, slab: SlabParams, bx: i32, by: i32, 
     let max_x = min_x + 1.0;
     let max_y = min_y + 1.0;
     let max_z = min_z + 1.0;
-    if probe.x > min_x + EPS
-        && probe.x < max_x - EPS
-        && probe.y > min_y + EPS
-        && probe.y < max_y - EPS
-        && probe.z > min_z + EPS
-        && probe.z < max_z - EPS
-        && from.x > min_x + EPS
-        && from.x < max_x - EPS
-        && from.y > min_y + EPS
-        && from.y < max_y - EPS
-        && from.z > min_z + EPS
-        && from.z < max_z - EPS
+    if probe.x > min_x + eps
+        && probe.x < max_x - eps
+        && probe.y > min_y + eps
+        && probe.y < max_y - eps
+        && probe.z > min_z + eps
+        && probe.z < max_z - eps
+        && from.x > min_x + eps
+        && from.x < max_x - eps
+        && from.y > min_y + eps
+        && from.y < max_y - eps
+        && from.z > min_z + eps
+        && from.z < max_z - eps
     {
         return true;
     }
@@ -1281,7 +1501,7 @@ fn strict_unit_cube_hit(from: Vector3<f64>, slab: SlabParams, bx: i32, by: i32, 
                 if tmax < tmin {
                     return false;
                 }
-            } else if $from_a <= $min_a + EPS || $from_a >= $max_a - EPS {
+            } else if $from_a <= $min_a + eps || $from_a >= $max_a - eps {
                 return false;
             }
         };
@@ -1289,7 +1509,265 @@ fn strict_unit_cube_hit(from: Vector3<f64>, slab: SlabParams, bx: i32, by: i32, 
     check_slab!(inv_x, from.x, min_x, max_x);
     check_slab!(inv_y, from.y, min_y, max_y);
     check_slab!(inv_z, from.z, min_z, max_z);
-    tmin > EPS && tmin < 1.0 - EPS && (tmax - tmin) > EPS
+    tmin > eps && tmin < 1.0 - eps && (tmax - tmin) > eps
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CubeHit {
+    Clear,
+    Grazing,
+    Strict,
+}
+
+/// Classifies a ray against a unit full cube into `Strict` (provably hits), `Clear` (provably
+/// misses by at least `eps`), or `Grazing` (within `eps` of a face/edge, needs exact DDA).
+#[inline]
+fn slab_hit_strict_or_loose(
+    from: Vector3<f64>,
+    to: Vector3<f64>,
+    slab: SlabParams,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    eps: f64,
+) -> CubeHit {
+    let (probe, inv_x, inv_y, inv_z) = slab;
+    let min_x = f64::from(bx);
+    let min_y = f64::from(by);
+    let min_z = f64::from(bz);
+    let max_x = min_x + 1.0;
+    let max_y = min_y + 1.0;
+    let max_z = min_z + 1.0;
+
+    // Fast conservative miss check on the inflated `[min - eps, max + eps]^3` cube.
+    let mut tmin_l = -eps;
+    let mut tmax_l = 1.0 + eps;
+    macro_rules! check_loose {
+        ($inv:expr, $from_a:expr, $min_a:expr, $max_a:expr) => {
+            if let Some(inv_d) = $inv {
+                let t_near = (($min_a - eps) - $from_a) * inv_d;
+                let t_far = (($max_a + eps) - $from_a) * inv_d;
+                let (t_entry, t_exit) = if inv_d >= 0.0 {
+                    (t_near, t_far)
+                } else {
+                    (t_far, t_near)
+                };
+                if t_entry > tmin_l {
+                    tmin_l = t_entry;
+                }
+                tmax_l = tmax_l.min(t_exit);
+                if tmax_l < tmin_l {
+                    return CubeHit::Clear;
+                }
+            } else if $from_a < $min_a - eps || $from_a > $max_a + eps {
+                return CubeHit::Clear;
+            }
+        };
+    }
+    check_loose!(inv_x, from.x, min_x, max_x);
+    check_loose!(inv_y, from.y, min_y, max_y);
+    check_loose!(inv_z, from.z, min_z, max_z);
+
+    if strict_unit_cube_hit_eps(from, (probe, inv_x, inv_y, inv_z), bx, by, bz, eps) {
+        return CubeHit::Strict;
+    }
+    let _ = to;
+    CubeHit::Grazing
+}
+
+/// Sweeps `Conv({p} U [s_min, s_max])` slice-by-slice along the dominant separation axis over
+/// `cache.solid_rows`, collecting up to `out.len()` `COLLIDER_FULL_CUBE` voxels.
+/// Returns `None` if a complex collider is encountered or more than `out.len()` solid voxels
+/// overlap the frustum.
+#[expect(
+    clippy::too_many_lines,
+    reason = "dominant-axis frustum interval projection over X/Y/Z bitboard slices"
+)]
+fn collect_frustum_full_cubes<const N: usize>(
+    cache: &BlockCache,
+    p: [f64; 3],
+    s_min: [f64; 3],
+    s_max: [f64; 3],
+    max_sep: [f64; 3],
+    eps: f64,
+    out: &mut [[i32; 3]; N],
+) -> Option<usize> {
+    let side = cache.side;
+    let side_usize = side as usize;
+    let [ox, oy, oz] = cache.origin;
+
+    let lmin = [
+        (fast_floor_i32(p[0].min(s_min[0]) - eps) - ox).clamp(0, side - 1) as usize,
+        (fast_floor_i32(p[1].min(s_min[1]) - eps) - oy).clamp(0, side - 1) as usize,
+        (fast_floor_i32(p[2].min(s_min[2]) - eps) - oz).clamp(0, side - 1) as usize,
+    ];
+    let lmax = [
+        (fast_floor_i32(p[0].max(s_max[0]) + eps) - ox).clamp(0, side - 1) as usize,
+        (fast_floor_i32(p[1].max(s_max[1]) + eps) - oy).clamp(0, side - 1) as usize,
+        (fast_floor_i32(p[2].max(s_max[2]) + eps) - oz).clamp(0, side - 1) as usize,
+    ];
+
+    let axis = if max_sep[0] >= max_sep[1] && max_sep[0] >= max_sep[2] {
+        0
+    } else if max_sep[1] >= max_sep[2] {
+        1
+    } else {
+        2
+    };
+    let d_lo = [s_min[0] - p[0], s_min[1] - p[1], s_min[2] - p[2]];
+    let d_hi = [s_max[0] - p[0], s_max[1] - p[1], s_max[2] - p[2]];
+
+    let slice_t_interval = |v_world: i32, a: usize| -> Option<(f64, f64)> {
+        let lo = f64::from(v_world) - eps - p[a];
+        let hi = f64::from(v_world + 1) + eps - p[a];
+        let (t_min, t_max) = if lo <= 0.0 && hi >= 0.0 {
+            let tm = if d_lo[a] > 0.0 {
+                (hi / d_lo[a]).min(1.0)
+            } else if d_hi[a] < 0.0 {
+                (lo / d_hi[a]).min(1.0)
+            } else {
+                1.0
+            };
+            (0.0, tm)
+        } else if lo > 0.0 {
+            if d_hi[a] <= 0.0 {
+                return None;
+            }
+            let t0 = (lo / d_hi[a]).clamp(0.0, 1.0);
+            let t1 = if d_lo[a] > 0.0 {
+                (hi / d_lo[a]).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            (t0, t1)
+        } else {
+            if d_lo[a] >= 0.0 {
+                return None;
+            }
+            let t0 = (hi / d_lo[a]).clamp(0.0, 1.0);
+            let t1 = if d_hi[a] < 0.0 {
+                (lo / d_hi[a]).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            (t0, t1)
+        };
+        (t_min <= t_max).then_some((t_min, t_max))
+    };
+
+    let project_axis = |a: usize, origin_a: i32, t0: f64, t1: f64| -> (usize, usize) {
+        let lo_val = p[a] + (t0 * d_lo[a]).min(t1 * d_lo[a]) - eps;
+        let hi_val = p[a] + (t0 * d_hi[a]).max(t1 * d_hi[a]) + eps;
+        let v0 = (fast_floor_i32(lo_val) - origin_a).clamp(lmin[a] as i32, lmax[a] as i32) as usize;
+        let v1 = (fast_floor_i32(hi_val) - origin_a).clamp(lmin[a] as i32, lmax[a] as i32) as usize;
+        (v0, v1)
+    };
+
+    let mut count = 0usize;
+    let solid_rows = &cache.solid_rows;
+    let full_rows = &cache.full_rows;
+
+    match axis {
+        0 => {
+            for lx in lmin[0]..=lmax[0] {
+                let wx = ox + lx as i32;
+                let Some((t0, t1)) = slice_t_interval(wx, 0) else {
+                    continue;
+                };
+                let (ly0, ly1) = project_axis(1, oy, t0, t1);
+                let (lz0, lz1) = project_axis(2, oz, t0, t1);
+                let bit = 1u64 << lx;
+                for ly in ly0..=ly1 {
+                    let y_off = ly * side_usize;
+                    for lz in lz0..=lz1 {
+                        let row_idx = y_off + lz;
+                        if (solid_rows[row_idx] & bit) != 0 {
+                            if (full_rows[row_idx] & bit) == 0 || count == N {
+                                return None;
+                            }
+                            out[count] = [wx, oy + ly as i32, oz + lz as i32];
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        1 => {
+            for ly in lmin[1]..=lmax[1] {
+                let wy = oy + ly as i32;
+                let Some((t0, t1)) = slice_t_interval(wy, 1) else {
+                    continue;
+                };
+                let (lx0, lx1) = project_axis(0, ox, t0, t1);
+                let (lz0, lz1) = project_axis(2, oz, t0, t1);
+                let span = lx1 - lx0 + 1;
+                let x_mask = if span == 64 {
+                    u64::MAX
+                } else {
+                    ((1u64 << span) - 1) << lx0
+                };
+                let y_off = ly * side_usize;
+                for lz in lz0..=lz1 {
+                    let row_idx = y_off + lz;
+                    let mut s_bits = solid_rows[row_idx] & x_mask;
+                    if s_bits == 0 {
+                        continue;
+                    }
+                    if (full_rows[row_idx] & s_bits) != s_bits {
+                        return None;
+                    }
+                    let wz = oz + lz as i32;
+                    while s_bits != 0 {
+                        if count == N {
+                            return None;
+                        }
+                        let lx = s_bits.trailing_zeros() as usize;
+                        s_bits &= s_bits - 1;
+                        out[count] = [ox + lx as i32, wy, wz];
+                        count += 1;
+                    }
+                }
+            }
+        }
+        _ => {
+            for lz in lmin[2]..=lmax[2] {
+                let wz = oz + lz as i32;
+                let Some((t0, t1)) = slice_t_interval(wz, 2) else {
+                    continue;
+                };
+                let (lx0, lx1) = project_axis(0, ox, t0, t1);
+                let (ly0, ly1) = project_axis(1, oy, t0, t1);
+                let span = lx1 - lx0 + 1;
+                let x_mask = if span == 64 {
+                    u64::MAX
+                } else {
+                    ((1u64 << span) - 1) << lx0
+                };
+                for ly in ly0..=ly1 {
+                    let row_idx = ly * side_usize + lz;
+                    let mut s_bits = solid_rows[row_idx] & x_mask;
+                    if s_bits == 0 {
+                        continue;
+                    }
+                    if (full_rows[row_idx] & s_bits) != s_bits {
+                        return None;
+                    }
+                    let wy = oy + ly as i32;
+                    while s_bits != 0 {
+                        if count == N {
+                            return None;
+                        }
+                        let lx = s_bits.trailing_zeros() as usize;
+                        s_bits &= s_bits - 1;
+                        out[count] = [ox + lx as i32, wy, wz];
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    Some(count)
 }
 
 vectorised! {
@@ -1481,28 +1959,49 @@ pub(super) struct SectionGuardView<'a, 'w> {
     bounds: [i32; 4], // [min_x, min_z, width, depth]
     bottom_y: i32,
     top_y: i32,
+    min_sec_y: i32,
+    non_air_sec_y_mask: u64,
+    sec_mask_valid: bool,
     guards: Vec<Option<ChunkSectionGuard<'a>>>,
 }
 
 impl<'a, 'w> SectionGuardView<'a, 'w> {
     pub(super) fn acquire(chunks: &'a ExplosionChunks<'w>) -> Self {
         let mut guards = Vec::with_capacity(chunks.chunks.len());
+        let min_sec_y = chunks.world.get_bottom_y() >> 4;
+        let mut non_air_sec_y_mask = 0u64;
+        let mut sec_mask_valid = true;
         for chunk_opt in &chunks.chunks {
-            guards.push(chunk_opt.as_ref().map(|c| {
-                (
-                    c.section.min_y,
-                    c.section
-                        .block_sections
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                )
-            }));
+            let guard = chunk_opt.as_ref().map(|c| {
+                let min_y = c.section.min_y;
+                let sections = c
+                    .section
+                    .block_sections
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let chunk_base_sy = min_y >> 4;
+                for (idx, sec) in sections.iter().enumerate() {
+                    if !is_air_section(sec) {
+                        let rel = (chunk_base_sy + idx as i32) - min_sec_y;
+                        if (0..64).contains(&rel) {
+                            non_air_sec_y_mask |= 1u64 << rel;
+                        } else {
+                            sec_mask_valid = false;
+                        }
+                    }
+                }
+                (min_y, sections)
+            });
+            guards.push(guard);
         }
         Self {
             chunks,
             bounds: chunks.header.bounds,
             bottom_y: chunks.world.get_bottom_y(),
             top_y: chunks.world.get_top_y(),
+            min_sec_y,
+            non_air_sec_y_mask,
+            sec_mask_valid,
             guards,
         }
     }
@@ -1587,6 +2086,36 @@ impl<'a, 'w> SectionGuardView<'a, 'w> {
                 }
 
                 let step = ray_steps[i];
+                // Exact vertical-band air pruning: if the center is air and the ray stays within
+                // our loaded chunk rectangle horizontally while traversing only homogeneous-air
+                // section layers, it provably hits zero non-air blocks.
+                if center_cost.is_nan() && self.sec_mask_valid {
+                    let max_steps = (f64::from(h) / f64::from(RAY_STEP_DECAY)).ceil() + 2.0;
+                    let end_x = pos.x + step.x * max_steps;
+                    let end_y = pos.y + step.y * max_steps;
+                    let end_z = pos.z + step.z * max_steps;
+                    let min_cx = fast_floor_i32(pos.x.min(end_x) - 1.0) >> 4;
+                    let max_cx = fast_floor_i32(pos.x.max(end_x) + 1.0) >> 4;
+                    let min_cz = fast_floor_i32(pos.z.min(end_z) - 1.0) >> 4;
+                    let max_cz = fast_floor_i32(pos.z.max(end_z) + 1.0) >> 4;
+                    let [bx0, bz0, bw, bd] = self.bounds;
+                    if min_cx >= bx0 && max_cx < bx0 + bw && min_cz >= bz0 && max_cz < bz0 + bd {
+                        let min_sy = (fast_floor_i32(pos.y.min(end_y) - 1.0) >> 4) - self.min_sec_y;
+                        let max_sy = (fast_floor_i32(pos.y.max(end_y) + 1.0) >> 4) - self.min_sec_y;
+                        let lo = min_sy.max(0);
+                        let hi = max_sy.min(63);
+                        let mask = if lo > hi {
+                            0u64
+                        } else if hi - lo >= 63 {
+                            u64::MAX
+                        } else {
+                            ((1u64 << (hi - lo + 1)) - 1) << lo
+                        };
+                        if (self.non_air_sec_y_mask & mask) == 0 {
+                            continue;
+                        }
+                    }
+                }
                 let mut px = pos.x + step.x;
                 let mut py = pos.y + step.y;
                 let mut pz = pos.z + step.z;
@@ -1633,6 +2162,30 @@ impl<'a, 'w> SectionGuardView<'a, 'w> {
                             };
                             if is_air_sec {
                                 last_cost = f32::NAN;
+                                // Advance register-only while conservatively inside this 16x16x16 section
+                                // so `px/py/pz/h` stay bit-exact without per-step floor/shift checks.
+                                let steps_to_exit = |p: f64, d: f64, s_coord: i32| -> f64 {
+                                    if d > 1.0e-9 {
+                                        (f64::from((s_coord + 1) << 4) - p) / d
+                                    } else if d < -1.0e-9 {
+                                        (p - f64::from(s_coord << 4)) / (-d)
+                                    } else {
+                                        1.0e9
+                                    }
+                                };
+                                let k_exit = steps_to_exit(px, step.x, cx)
+                                    .min(steps_to_exit(py, step.y, sy))
+                                    .min(steps_to_exit(pz, step.z, cz))
+                                    .min(f64::from(h) / f64::from(RAY_STEP_DECAY));
+                                let k_safe = (k_exit.floor() as i32) - 1;
+                                if k_safe > 0 {
+                                    for _ in 0..k_safe {
+                                        px += step.x;
+                                        py += step.y;
+                                        pz += step.z;
+                                        h -= RAY_STEP_DECAY;
+                                    }
+                                }
                                 while h > 0.0 {
                                     px += step.x;
                                     py += step.y;

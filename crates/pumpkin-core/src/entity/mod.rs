@@ -2146,32 +2146,149 @@ impl EntityChunkPos {
     }
 }
 
-/// Entity motion, including vanilla shulkers' no-op `setDeltaMovement`.
+/// Entity motion, including vanilla shulkers' no-op `setDeltaMovement` and lazy impulse batches.
 pub struct EntityVelocity {
     value: atomic_math::AtomicVec3,
     movable: bool,
+    has_pending: AtomicBool,
+    pending: std::sync::Mutex<Option<atomic_math::PendingImpulseSub>>,
 }
 
 impl EntityVelocity {
     #[inline]
     #[must_use]
     pub fn load(&self) -> Vector3<f64> {
+        if self.has_pending.load(Ordering::Acquire) {
+            return self.load_with_pending();
+        }
+        self.value.load()
+    }
+
+    #[cold]
+    fn load_with_pending(&self) -> Vector3<f64> {
+        let mut guard = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(sub) = guard.as_mut() {
+            if let Some((new_v, new_step)) =
+                sub.batch.apply_pending(self.value.load(), sub.start_step)
+            {
+                self.value.store(new_v);
+                sub.start_step = new_step;
+            }
+            if sub.batch.is_sealed() {
+                *guard = None;
+                self.has_pending.store(false, Ordering::Release);
+            }
+        }
         self.value.load()
     }
 
     #[inline]
     pub fn store(&self, value: Vector3<f64>) {
-        if self.movable {
-            self.value.store(value);
+        if !self.movable {
+            return;
+        }
+        if self.has_pending.load(Ordering::Acquire) {
+            self.store_with_pending(value);
+            return;
+        }
+        self.value.store(value);
+    }
+
+    #[cold]
+    fn store_with_pending(&self, value: Vector3<f64>) {
+        let mut guard = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.value.store(value);
+        if let Some(sub) = guard.as_mut() {
+            if sub.batch.is_sealed() {
+                *guard = None;
+                self.has_pending.store(false, Ordering::Release);
+            } else {
+                sub.start_step = sub.batch.total_steps();
+            }
         }
     }
 
     /// Atomically adds `delta` to velocity under a single seqlock acquisition.
     #[inline]
     pub fn add(&self, delta: Vector3<f64>) {
-        if self.movable {
+        if !self.movable {
+            return;
+        }
+        if self.has_pending.load(Ordering::Acquire) {
+            self.add_with_pending(delta);
+            return;
+        }
+        self.value.fetch_add(delta);
+    }
+
+    #[cold]
+    fn add_with_pending(&self, delta: Vector3<f64>) {
+        let mut guard = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(sub) = guard.as_mut() {
+            if let Some((new_v, new_step)) =
+                sub.batch.apply_pending(self.value.load(), sub.start_step)
+            {
+                self.value.store(new_v);
+                sub.start_step = new_step;
+            }
+            self.value.fetch_add(delta);
+            if sub.batch.is_sealed() {
+                *guard = None;
+                self.has_pending.store(false, Ordering::Release);
+            } else {
+                sub.start_step = sub.batch.total_steps();
+            }
+        } else {
             self.value.fetch_add(delta);
         }
+    }
+
+    /// Subscribes this entity to a shared `PendingImpulseBatch`, flushing any prior batch first.
+    pub(crate) fn attach_impulse_batch(&self, batch: Arc<atomic_math::PendingImpulseBatch>) {
+        if !self.movable {
+            return;
+        }
+        let mut guard = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(old_sub) = guard.as_mut()
+            && let Some((new_v, _)) = old_sub
+                .batch
+                .apply_pending(self.value.load(), old_sub.start_step)
+        {
+            self.value.store(new_v);
+        }
+        let start_step = batch.total_steps();
+        *guard = Some(atomic_math::PendingImpulseSub { batch, start_step });
+        self.has_pending.store(true, Ordering::Release);
+    }
+
+    /// Flushes and detaches any pending impulse batch when the entity is removed.
+    #[inline]
+    pub(crate) fn detach_on_remove(&self) {
+        if !self.has_pending.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(sub) = guard.take()
+            && let Some((new_v, _)) = sub.batch.apply_pending(self.value.load(), sub.start_step)
+        {
+            self.value.store(new_v);
+        }
+        self.has_pending.store(false, Ordering::Release);
     }
 }
 
@@ -2398,6 +2515,8 @@ impl Entity {
             velocity: EntityVelocity {
                 value: atomic_math::AtomicVec3::new(Vector3::default()),
                 movable: true,
+                has_pending: AtomicBool::new(false),
+                pending: std::sync::Mutex::new(None),
             },
             pose: AtomicCell::new(EntityPose::Standing),
             bounding_box,
@@ -5956,6 +6075,7 @@ impl Entity {
         {
             return None;
         }
+        self.velocity.detach_on_remove();
         self.removed.store(true, Ordering::Release);
 
         // Vanilla `calculatePassengerTransition`: each passenger keeps its offset and

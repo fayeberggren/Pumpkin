@@ -388,8 +388,52 @@ impl AtomicOptColumnRange {
     }
 }
 
+/// A cluster of co-located free push-only entities (`TNTEntity`, `FallingEntity`) sharing
+/// identical type, position, and bounding box while `bounds_change_gen` is unchanged.
+pub struct PushOnlyGroup {
+    pub entity_type: &'static pumpkin_data::entity::EntityType,
+    pub pos: Vector3<f64>,
+    pub eye_pos: Vector3<f64>,
+    pub bbox: BoundingBox,
+    pub bbox_bits: [u64; 6],
+    pub members: Vec<Arc<dyn EntityBase>>,
+    pub(crate) batch: Arc<crate::entity::atomic_math::PendingImpulseBatch>,
+    pub batch_attached: AtomicBool,
+}
+
+impl Drop for PushOnlyGroup {
+    fn drop(&mut self) {
+        self.batch.seal();
+    }
+}
+
+/// Cached explosion query split into position-clustered push-only groups (valid when no
+/// non-push-only entities are present and `bounds_change_gen` has not changed).
+pub struct ClusteredExplosionEntities {
+    pub bounds_gen: u64,
+    pub push_groups: Vec<PushOnlyGroup>,
+}
+
+impl ClusteredExplosionEntities {
+    pub fn seal_all(&self) {
+        for group in &self.push_groups {
+            group.batch.seal();
+        }
+    }
+}
+
+/// Non-player entities returned by `EntityIndex::query_explosion_box`.
+#[expect(
+    clippy::rc_buffer,
+    reason = "shares the cached Arc<Vec<_>> snapshot so incremental pushes can use Arc::make_mut"
+)]
+pub enum ExplosionEntities {
+    Flat(Arc<Vec<Arc<dyn EntityBase>>>),
+    Clustered(Arc<ClusteredExplosionEntities>),
+}
+
 /// Result of an explosion entity box query: `(non_player_entities, matched_players)`.
-pub type ExplosionQueryResult = (Arc<Vec<Arc<dyn EntityBase>>>, Vec<Arc<Player>>);
+pub type ExplosionQueryResult = (ExplosionEntities, Vec<Arc<Player>>);
 
 /// Outcome of updating an entity's bounds in the spatial index.
 enum BoundsUpdate {
@@ -1089,7 +1133,13 @@ impl Index {
         radius_sq: f64,
         cell_limit: u64,
     ) -> Vec<usize> {
-        let matches = |slot: &usize| self.entities[*slot].is_some();
+        let matches = |slot: &usize| {
+            if self.entities[*slot].is_none() {
+                return false;
+            }
+            let b = self.bounds[*slot].load();
+            area.intersects(&b) && aabb_dist_sq(b.min, b.max, center) <= radius_sq
+        };
         let Some(range) = CellRange::of(area) else {
             return (0..self.entities.len()).filter(matches).collect();
         };
@@ -1522,9 +1572,117 @@ impl Drop for PendingUuidGuard<'_> {
 struct ExplosionQueryCache {
     expected_structural_gen: u64,
     entry_move_gen: u64,
+    bounds_gen: u64,
     cached_area: BoundingBox,
     entities: Arc<Vec<Arc<dyn EntityBase>>>,
+    clustered: Option<Arc<ClusteredExplosionEntities>>,
     added: Vec<Arc<dyn EntityBase>>,
+}
+
+impl Drop for ExplosionQueryCache {
+    fn drop(&mut self) {
+        if let Some(clustered) = &self.clustered {
+            clustered.seal_all();
+        }
+    }
+}
+
+/// Groups free push-only entities by exact `(entity_type, pos_bits, bbox_bits)` when all
+/// non-player entities in the snapshot are push-only and at least one stack has >= 8 members.
+fn build_push_only_clusters(
+    entities: &[Arc<dyn EntityBase>],
+    bounds_gen: u64,
+) -> Option<Arc<ClusteredExplosionEntities>> {
+    if entities.len() < 8 {
+        return None;
+    }
+    // Zero-allocation pre-check: abort immediately if any sampled entity is stateful or no
+    // duplicate position appears in the first 32 live entries (scattered clouds).
+    let mut sample_pos = [[0u64; 3]; 32];
+    let mut sample_len = 0usize;
+    let mut has_dup = false;
+    for entity_base in entities {
+        let entity = entity_base.get_entity();
+        if entity.is_removed() {
+            continue;
+        }
+        if !entity_base.is_explosion_push_only() || entity.has_vehicle() || entity.has_passengers()
+        {
+            return None;
+        }
+        let pos = entity.pos.load();
+        let pos_bits = [pos.x.to_bits(), pos.y.to_bits(), pos.z.to_bits()];
+        if sample_pos[..sample_len].contains(&pos_bits) {
+            has_dup = true;
+            break;
+        }
+        sample_pos[sample_len] = pos_bits;
+        sample_len += 1;
+        if sample_len == sample_pos.len() {
+            break;
+        }
+    }
+    if !has_dup {
+        return None;
+    }
+
+    let mut key_to_idx: FxHashMap<
+        (
+            &'static pumpkin_data::entity::EntityType,
+            [u64; 3],
+            [u64; 6],
+        ),
+        usize,
+    > = FxHashMap::default();
+    let mut groups: Vec<PushOnlyGroup> = Vec::new();
+    let mut max_group_len = 0usize;
+
+    for entity_base in entities {
+        let entity = entity_base.get_entity();
+        if entity.is_removed() {
+            continue;
+        }
+        if !entity_base.is_explosion_push_only() || entity.has_vehicle() || entity.has_passengers()
+        {
+            return None;
+        }
+        let pos = entity.pos.load();
+        let pos_bits = [pos.x.to_bits(), pos.y.to_bits(), pos.z.to_bits()];
+        let bbox = entity.bounding_box.load();
+        let bbox_bits = [
+            bbox.min.x.to_bits(),
+            bbox.min.y.to_bits(),
+            bbox.min.z.to_bits(),
+            bbox.max.x.to_bits(),
+            bbox.max.y.to_bits(),
+            bbox.max.z.to_bits(),
+        ];
+        let key = (entity.entity_type, pos_bits, bbox_bits);
+        let idx = *key_to_idx.entry(key).or_insert_with(|| {
+            let i = groups.len();
+            groups.push(PushOnlyGroup {
+                entity_type: entity.entity_type,
+                pos,
+                eye_pos: entity.get_eye_pos(),
+                bbox,
+                bbox_bits,
+                members: Vec::new(),
+                batch: crate::entity::atomic_math::PendingImpulseBatch::new(),
+                batch_attached: AtomicBool::new(false),
+            });
+            i
+        });
+        groups[idx].members.push(entity_base.clone());
+        max_group_len = max_group_len.max(groups[idx].members.len());
+    }
+
+    if max_group_len < 8 {
+        return None;
+    }
+    Some(Arc::new(ClusteredExplosionEntities {
+        bounds_gen,
+        push_groups: groups,
+    }))
 }
 
 /// Spatial index for the world's players and other entities.
@@ -1539,6 +1697,9 @@ pub struct EntityIndex {
     /// Monotonically bumped on every `set_bounds` change so installing `ExplosionQueryCache`
     /// never commits a snapshot that raced with a concurrent entity move.
     bounds_change_gen: AtomicU64,
+    /// `bounds_change_gen` observed on the previous explosion query, used to skip padded
+    /// cache allocation while entities are actively moving between blasts.
+    last_explosion_bounds_gen: AtomicU64,
     explosion_query_cache: Mutex<Option<ExplosionQueryCache>>,
 }
 
@@ -1553,16 +1714,28 @@ impl EntityIndex {
             cache_area: AtomicBBox::new(BoundingBox::new(Vector3::default(), Vector3::default())),
             entry_move_gen: AtomicU64::new(0),
             bounds_change_gen: AtomicU64::new(0),
+            last_explosion_bounds_gen: AtomicU64::new(u64::MAX),
             explosion_query_cache: Mutex::default(),
         }
     }
 
+    #[inline]
+    pub(crate) fn bounds_change_gen(&self) -> u64 {
+        self.bounds_change_gen.load(Ordering::Acquire)
+    }
+
     pub(crate) fn clear_explosion_query_cache(&self) {
         if self.has_explosion_cache.swap(false, Ordering::AcqRel) {
-            *self
+            let prev = self
                 .explosion_query_cache
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(entry) = prev
+                && let Some(clustered) = &entry.clustered
+            {
+                clustered.seal_all();
+            }
         }
     }
 
@@ -1631,6 +1804,9 @@ impl EntityIndex {
                     entry.expected_structural_gen = next_structural_gen;
                     let b = entity.get_entity().bounding_box.load();
                     if entry.cached_area.intersects(&b) {
+                        if let Some(clustered) = entry.clustered.take() {
+                            clustered.seal_all();
+                        }
                         entry.added.push(entity.clone());
                     }
                 }
@@ -2074,6 +2250,9 @@ impl EntityIndex {
         let structural_gen = registry.structural_gen();
         let entry_move_gen = self.entry_move_gen.load(Ordering::Acquire);
         let bounds_before = self.bounds_change_gen.load(Ordering::Acquire);
+        let prev_bounds_gen = self
+            .last_explosion_bounds_gen
+            .swap(bounds_before, Ordering::AcqRel);
 
         if self.has_explosion_cache.load(Ordering::Acquire) {
             let mut cache = self
@@ -2091,6 +2270,9 @@ impl EntityIndex {
                 && area.max.z <= entry.cached_area.max.z
             {
                 if !entry.added.is_empty() {
+                    if let Some(clustered) = entry.clustered.take() {
+                        clustered.seal_all();
+                    }
                     let vec = Arc::make_mut(&mut entry.entities);
                     vec.append(&mut entry.added);
                     // Compact dead entries when most of the leading entries have been removed.
@@ -2105,37 +2287,53 @@ impl EntityIndex {
                         }
                     }
                 }
-                return (entry.entities.clone(), matched_players);
+                if entry.bounds_gen != bounds_before {
+                    if let Some(clustered) = entry.clustered.take() {
+                        clustered.seal_all();
+                    }
+                    return (
+                        ExplosionEntities::Flat(entry.entities.clone()),
+                        matched_players,
+                    );
+                }
+                if let Some(clustered) = &entry.clustered {
+                    return (
+                        ExplosionEntities::Clustered(clustered.clone()),
+                        matched_players,
+                    );
+                }
+                return (
+                    ExplosionEntities::Flat(entry.entities.clone()),
+                    matched_players,
+                );
             }
         }
 
-        // Pad the cached box slightly for typical blasts so nearby explosions in a chain
-        // reuse one superset snapshot without over-scanning distant entities.
+        // Only allocate a padded cached snapshot when entities did not move since the prior
+        // explosion; otherwise run a tight sphere query so moving clouds never thrash the cache.
         let span_x = area.max.x - area.min.x;
-        let pad = if span_x <= 32.0 { 2.0 } else { 0.0 };
-        let cached_area = if pad > 0.0 {
-            area.expand_all(pad)
+        let use_padded_cache = span_x <= 32.0 && bounds_before == prev_bounds_gen;
+        let cached_area = if use_padded_cache {
+            area.expand_all(2.0)
         } else {
             area
         };
         let (entities, has_parts) = self.with_index(registry, |index| {
-            let entities: Vec<Arc<dyn EntityBase>> = if pad > 0.0 {
+            let entities: Vec<Arc<dyn EntityBase>> = if use_padded_cache {
                 let slots = index.candidates_with_limit(&cached_area, |_| true, 256);
                 slots
                     .into_iter()
                     .filter(|&slot| index.intersects(slot, &cached_area))
                     .filter_map(|slot| index.entities[slot].as_ref().and_then(Weak::upgrade))
+                    .filter(|e| !e.get_entity().is_removed())
                     .collect()
             } else {
                 let slots =
                     index.candidates_in_sphere(&area, center, radius_sq, EXPLOSION_CELL_LIMIT);
                 slots
                     .into_iter()
-                    .filter(|&slot| {
-                        let b = index.bounds[slot].load();
-                        area.intersects(&b) && aabb_dist_sq(b.min, b.max, center) <= radius_sq
-                    })
                     .filter_map(|slot| index.entities[slot].as_ref().and_then(Weak::upgrade))
+                    .filter(|e| !e.get_entity().is_removed())
                     .collect()
             };
             let parts: Vec<_> = index
@@ -2159,12 +2357,17 @@ impl EntityIndex {
         let structural_after = registry.structural_gen();
         let entry_move_after = self.entry_move_gen.load(Ordering::Acquire);
         let bounds_after = self.bounds_change_gen.load(Ordering::Acquire);
-        if pad > 0.0
+        if use_padded_cache
             && !has_parts
             && structural_after == structural_gen
             && entry_move_after == entry_move_gen
             && bounds_after == bounds_before
         {
+            let clustered = build_push_only_clusters(&result, bounds_before);
+            let returned = clustered.as_ref().map_or_else(
+                || ExplosionEntities::Flat(result.clone()),
+                |c| ExplosionEntities::Clustered(c.clone()),
+            );
             // Install `cache_area` under the cache lock so concurrent `set_bounds` cannot miss
             // a move into a replaced cache region while another reader observes it.
             let mut cache = self
@@ -2175,8 +2378,10 @@ impl EntityIndex {
             *cache = Some(ExplosionQueryCache {
                 expected_structural_gen: structural_gen,
                 entry_move_gen,
+                bounds_gen: bounds_before,
                 cached_area,
-                entities: result.clone(),
+                entities: result,
+                clustered,
                 added: Vec::new(),
             });
             drop(cache);
@@ -2184,8 +2389,9 @@ impl EntityIndex {
             if self.bounds_change_gen.load(Ordering::SeqCst) != bounds_before {
                 self.clear_explosion_query_cache();
             }
+            return (returned, matched_players);
         }
-        (result, matched_players)
+        (ExplosionEntities::Flat(result), matched_players)
     }
 
     pub fn by_id(&self, registry: &EntityRegistry, id: i32) -> Option<Arc<dyn EntityBase>> {
