@@ -83,6 +83,7 @@ use uuid::Uuid;
 pub mod ageable;
 pub mod ai;
 pub mod area_effect_cloud;
+pub mod atomic_math;
 pub mod attributes;
 pub mod boss;
 pub mod bouncy;
@@ -582,6 +583,16 @@ pub trait EntityBase: Send + Sync + std::any::Any {
         false
     }
 
+    /// Whether this entity overrides [`Self::get_block_explosion_resistance`].
+    fn has_custom_explosion_resistance(&self) -> bool {
+        false
+    }
+
+    /// True if this entity only receives a velocity impulse from a default explosion.
+    fn is_explosion_push_only(&self) -> bool {
+        false
+    }
+
     /// Prevents stale motion from being shown after a chunk's saved entity becomes live.
     fn clear_motion_on_chunk_load(&self) {
         self.get_entity().velocity.store(Vector3::default());
@@ -854,6 +865,12 @@ pub trait EntityBase: Send + Sync + std::any::Any {
     }
 
     fn is_collidable(&self, _entity: Option<&dyn EntityBase>) -> bool {
+        false
+    }
+
+    /// Whether [`Self::is_collidable`] can ever return `true` for this entity.
+    /// Used by `EntityIndex` to skip non-collidable entities during movement collision scans.
+    fn may_be_collidable(&self) -> bool {
         false
     }
 
@@ -1894,7 +1911,7 @@ pub struct Entity {
     /// Uses `ArcSwap` to allow atomic updates when changing dimensions.
     pub world: ArcSwap<World>,
     /// The entity's current position in the world
-    pub pos: AtomicCell<Vector3<f64>>,
+    pub pos: atomic_math::AtomicVec3,
     /// The last known position of the entity.
     pub last_pos: AtomicCell<Vector3<f64>>,
     /// The last movement vector
@@ -2131,26 +2148,36 @@ impl EntityChunkPos {
 
 /// Entity motion, including vanilla shulkers' no-op `setDeltaMovement`.
 pub struct EntityVelocity {
-    value: AtomicCell<Vector3<f64>>,
+    value: atomic_math::AtomicVec3,
     movable: bool,
 }
 
 impl EntityVelocity {
+    #[inline]
     #[must_use]
     pub fn load(&self) -> Vector3<f64> {
         self.value.load()
     }
 
+    #[inline]
     pub fn store(&self, value: Vector3<f64>) {
         if self.movable {
             self.value.store(value);
+        }
+    }
+
+    /// Atomically adds `delta` to velocity under a single seqlock acquisition.
+    #[inline]
+    pub fn add(&self, delta: Vector3<f64>) {
+        if self.movable {
+            self.value.fetch_add(delta);
         }
     }
 }
 
 /// Entity bounds that keep the world's spatial queries current when written.
 pub struct EntityBoundingBox {
-    value: AtomicCell<BoundingBox>,
+    value: atomic_math::AtomicBBox,
     index: std::sync::RwLock<std::sync::Weak<crate::world::EntityIndex>>,
     is_player: bool,
     entity_id: i32,
@@ -2159,7 +2186,7 @@ pub struct EntityBoundingBox {
 impl EntityBoundingBox {
     fn new(world: &World, entity_id: i32, entity_type: &EntityType, bounds: BoundingBox) -> Self {
         Self {
-            value: AtomicCell::new(bounds),
+            value: atomic_math::AtomicBBox::new(bounds),
             index: std::sync::RwLock::new(Arc::downgrade(&world.entity_index)),
             is_player: entity_type == &EntityType::PLAYER,
             entity_id,
@@ -2345,7 +2372,7 @@ impl Entity {
             lava_height: AtomicCell::new(0.0),
             horizontal_collision: AtomicBool::new(false),
             vertical_collision: AtomicBool::new(false),
-            pos: AtomicCell::new(position),
+            pos: atomic_math::AtomicVec3::new(position),
             last_pos: AtomicCell::new(position),
             movement: AtomicCell::new(Vector3::default()),
             block_pos: AtomicCell::new(BlockPos(Vector3::new(floor_x, floor_y, floor_z))),
@@ -2369,7 +2396,7 @@ impl Entity {
             body_yaw: AtomicCell::new(0.0),
             pitch: AtomicCell::new(0.0),
             velocity: EntityVelocity {
-                value: AtomicCell::new(Vector3::default()),
+                value: atomic_math::AtomicVec3::new(Vector3::default()),
                 movable: true,
             },
             pose: AtomicCell::new(EntityPose::Standing),
@@ -3225,7 +3252,7 @@ impl Entity {
         caller: &dyn EntityBase,
     ) -> Vec<BoundingBox> {
         let mut collisions = Vec::new();
-        for entity in self.world.load().get_all_at_box(test_area) {
+        for entity in self.world.load().get_collidable_entities_at_box(test_area) {
             let other = entity.get_entity();
             if other.entity_id != self.entity_id
                 && !entity.is_spectator()
@@ -3257,15 +3284,53 @@ impl Entity {
         entity_colliders: &[BoundingBox],
     ) -> Collision {
         let bounding_box = self.bounding_box.load();
+        let world = self.world.load();
 
-        let (mut collisions, block_positions) = self
-            .world
-            .load()
-            .get_block_collisions(bounding_box.stretch(movement), caller);
+        // Vanilla resolves Y first. For high vertical speed (e.g. stacked TNT pushed downward
+        // against a floor), probing a 2-block vertical window first stops early whenever an
+        // immediate obstacle clamps Y, avoiding scanning hundreds of unreachable blocks.
+        let mut adjusted_movement = Vector3::new(0.0, 0.0, 0.0);
+        let mut y_resolved = false;
+        let near_early = if movement.y.abs() > 2.0 {
+            let near_y = movement.y.clamp(-2.0, 2.0);
+            let (mut near_collisions, near_positions) = world
+                .get_block_collisions(bounding_box.stretch(Vector3::new(0.0, near_y, 0.0)), caller);
+            near_collisions.extend(entity_colliders.iter().copied());
+            let (allowed_y, _) = bounding_box.collide_along(Axis::Y, &near_collisions, movement.y);
+            let stopped_early = if movement.y < 0.0 {
+                allowed_y > near_y
+            } else {
+                allowed_y < near_y
+            };
+            stopped_early.then(|| {
+                adjusted_movement.y = allowed_y;
+                y_resolved = true;
+                if movement.x == 0.0 && movement.z == 0.0 {
+                    (near_collisions, near_positions)
+                } else {
+                    let shifted = bounding_box.shift(adjusted_movement);
+                    let horiz_query = if movement.y < 0.0 {
+                        shifted
+                            .expand_towards(0.0, -1.0e-5, 0.0)
+                            .stretch(Vector3::new(movement.x, 0.0, movement.z))
+                    } else {
+                        shifted.stretch(Vector3::new(movement.x, 0.0, movement.z))
+                    };
+                    let (mut c, p) = world.get_block_collisions(horiz_query, caller);
+                    c.extend(entity_colliders.iter().copied());
+                    (c, p)
+                }
+            })
+        } else {
+            None
+        };
+        let (collisions, block_positions) = near_early.unwrap_or_else(|| {
+            let (mut c, p) = world.get_block_collisions(bounding_box.stretch(movement), caller);
+            c.extend(entity_colliders.iter().copied());
+            (c, p)
+        });
 
-        collisions.extend(entity_colliders.iter().copied());
-
-        if collisions.is_empty() {
+        if collisions.is_empty() && !y_resolved {
             return Collision::free(movement);
         }
 
@@ -3275,8 +3340,10 @@ impl Entity {
         } else {
             [Axis::Y, Axis::X, Axis::Z]
         };
-        let mut adjusted_movement = Vector3::new(0.0, 0.0, 0.0);
         for axis in order {
+            if y_resolved && axis == Axis::Y {
+                continue;
+            }
             let wanted = movement.get_axis(axis);
             if wanted == 0.0 {
                 continue;
@@ -3459,17 +3526,28 @@ impl Entity {
         let Some(server) = self.world.load().server.upgrade() else {
             return Some(knockback);
         };
-        let mut event =
-            crate::plugin::api::events::entity::entity_knockback::EntityKnockbackEvent {
-                entity_id: self.entity_id,
-                hit_by_id: attacker.map(|attacker| attacker.entity_id),
-                knockback,
-                cancelled: false,
-            };
-        event = server.plugin_manager.fire_blocking(&server, event);
-        let mut knockback = event.knockback;
-        let mut cancelled = event.cancelled;
-        if let Some(attacker) = attacker {
+        let has_kb = server
+            .plugin_manager
+            .has_handlers::<crate::plugin::api::events::entity::entity_knockback::EntityKnockbackEvent>();
+        let has_kb_by = attacker.is_some()
+            && server.plugin_manager.has_handlers::<crate::plugin::api::events::entity::entity_knockback_by_entity::EntityKnockbackByEntityEvent>();
+        if !has_kb && !has_kb_by {
+            return Some(knockback);
+        }
+        let (mut knockback, mut cancelled) = if has_kb {
+            let mut event =
+                crate::plugin::api::events::entity::entity_knockback::EntityKnockbackEvent {
+                    entity_id: self.entity_id,
+                    hit_by_id: attacker.map(|attacker| attacker.entity_id),
+                    knockback,
+                    cancelled: false,
+                };
+            event = server.plugin_manager.fire_blocking(&server, event);
+            (event.knockback, event.cancelled)
+        } else {
+            (knockback, false)
+        };
+        if has_kb_by && let Some(attacker) = attacker {
             let mut event = crate::plugin::api::events::entity::entity_knockback_by_entity::EntityKnockbackByEntityEvent::new(
                 self.entity_id,
                 attacker.entity_id,

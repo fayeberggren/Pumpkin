@@ -6,7 +6,10 @@ use pumpkin_data::block_properties::blocks_movement;
 use pumpkin_data::fluid::FluidState;
 use pumpkin_data::{Block, BlockStateId, fluid::Fluid};
 use pumpkin_data::{BlockDirection, BlockState, HorizontalFacingExt};
-use pumpkin_util::math::{boundingbox::BoundingBox, position::BlockPos, vector3::Vector3};
+use pumpkin_util::math::{
+    boundingbox::BoundingBox, position::BlockPos, vector2::Vector2, vector3::Vector3,
+};
+use pumpkin_world::chunk::palette::{BlockPalette, PalettedContainer};
 
 impl World {
     pub fn contains_any_liquid(&self, bounding_box: BoundingBox) -> bool {
@@ -197,70 +200,51 @@ impl World {
         }
     }
 
-    // For adjusting movement
+    /// Collects block collision shapes intersecting `bounding_box`.
     pub fn get_block_collisions(
         &self,
         bounding_box: BoundingBox,
         entity: &dyn EntityBase,
     ) -> (Vec<BoundingBox>, Vec<(usize, BlockPos)>) {
         let mut collisions = Vec::new();
-
         let mut positions = Vec::new();
 
         let min = BlockPos::floored_v(bounding_box.min.add_raw(0.0, -0.50001, 0.0));
         let max = bounding_box.max_block_pos();
-        let pos_iter = BlockPos::iterate(min, max);
+        let min_y = min.0.y.max(self.get_bottom_y());
+        let max_y = max.0.y.min(self.get_top_y());
         let ignored = entity.ignored_block_collisions();
+        let has_liquid_collision = entity
+            .get_mob()
+            .and_then(crate::entity::mob::Mob::liquid_collision_shape)
+            .is_some();
 
-        for pos in pos_iter {
-            if ignored.is_some_and(|(below, slope)| pos == below || slope == Some(pos)) {
-                continue;
-            }
-            let state = self.get_block_state(&pos);
+        if min.0.x <= max.0.x && min_y <= max_y && min.0.z <= max.0.z {
+            let min_cx = min.0.x >> 4;
+            let max_cx = max.0.x >> 4;
+            let min_cz = min.0.z >> 4;
+            let max_cz = max.0.z >> 4;
 
-            if state.is_air() {
-                continue;
-            }
-
-            let block = Block::from_state_id(state.id);
-            let mut collided = false;
-
-            if block == &Block::MOVING_PISTON {
-                // Added from the moving block below, its shape can leave the cell.
-                continue;
-            }
-            if block == &Block::POWDER_SNOW {
-                if let Some(shape) =
-                    crate::block::blocks::powder_snow::collision_shape_for_entity(entity, &pos)
-                {
-                    let shape = shape.at_pos(pos);
-                    if shape.intersects(&bounding_box) {
-                        collided = true;
-                        collisions.push(shape);
-                    }
+            for cz in min_cz..=max_cz {
+                let z0 = (cz << 4).max(min.0.z);
+                let z1 = ((cz << 4) + 15).min(max.0.z);
+                for cx in min_cx..=max_cx {
+                    let x0 = (cx << 4).max(min.0.x);
+                    let x1 = ((cx << 4) + 15).min(max.0.x);
+                    self.level.read_chunk_sync(&Vector2::new(cx, cz), |chunk| {
+                        Self::collect_chunk_block_collisions(
+                            chunk,
+                            &bounding_box,
+                            entity,
+                            ignored,
+                            has_liquid_collision,
+                            [x0, min_y, z0],
+                            [x1, max_y, z1],
+                            &mut collisions,
+                            &mut positions,
+                        );
+                    });
                 }
-            } else if block == &Block::LAVA || block == &Block::WATER {
-                if let Some(shape) =
-                    Self::liquid_collision_shape_for_entity(entity, self, &pos, state.id)
-                {
-                    let shape = shape.at_pos(pos);
-                    if shape.intersects(&bounding_box) {
-                        collided = true;
-                        collisions.push(shape);
-                    }
-                }
-            } else {
-                for shape in state.get_block_collision_shapes_at(&pos) {
-                    let shape = shape.at_pos(pos);
-                    if shape.intersects(&bounding_box) {
-                        collided = true;
-                        collisions.push(shape);
-                    }
-                }
-            }
-
-            if collided {
-                positions.push((collisions.len(), pos));
             }
         }
 
@@ -283,11 +267,130 @@ impl World {
         (collisions, positions)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal chunk-section collision helper avoids allocating an options struct per chunk"
+    )]
+    fn collect_chunk_block_collisions(
+        chunk: &pumpkin_world::chunk::ChunkData,
+        bounding_box: &BoundingBox,
+        entity: &dyn EntityBase,
+        ignored: Option<(BlockPos, Option<BlockPos>)>,
+        has_liquid_collision: bool,
+        min: [i32; 3],
+        max: [i32; 3],
+        collisions: &mut Vec<BoundingBox>,
+        positions: &mut Vec<(usize, BlockPos)>,
+    ) {
+        let section_min_y = chunk.section.min_y;
+        let sections = chunk
+            .section
+            .block_sections
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if sections.is_empty() || max[1] < section_min_y {
+            return;
+        }
+        let start_sec = ((min[1] - section_min_y) >> 4).max(0) as usize;
+        let end_sec = (((max[1] - section_min_y) >> 4).max(0) as usize).min(sections.len() - 1);
+        if start_sec > end_sec {
+            return;
+        }
+        for (sec_idx, section) in sections
+            .iter()
+            .enumerate()
+            .take(end_sec + 1)
+            .skip(start_sec)
+        {
+            if matches!(
+                section,
+                PalettedContainer::Homogeneous(id)
+                    if *id == BlockStateId::AIR || BlockState::from_id(*id).is_air()
+            ) {
+                continue;
+            }
+            let sec_base_y = section_min_y + (sec_idx * BlockPalette::SIZE) as i32;
+            let y0 = sec_base_y.max(min[1]);
+            let y1 = (sec_base_y + BlockPalette::SIZE as i32 - 1).min(max[1]);
+            for y in y0..=y1 {
+                let ry = (y - sec_base_y) as usize;
+                for z in min[2]..=max[2] {
+                    let rz = (z & 15) as usize;
+                    for x in min[0]..=max[0] {
+                        let rx = (x & 15) as usize;
+                        let state_id = section.get(rx, ry, rz);
+                        if state_id == BlockStateId::AIR {
+                            continue;
+                        }
+                        let pos = BlockPos::new(x, y, z);
+                        if ignored.is_some_and(|(below, slope)| pos == below || slope == Some(pos))
+                        {
+                            continue;
+                        }
+                        let (block, state) = BlockState::from_id_with_block(state_id);
+                        if state.is_air() || block == &Block::MOVING_PISTON {
+                            continue;
+                        }
+                        let mut collided = false;
+                        if block == &Block::POWDER_SNOW {
+                            if let Some(shape) =
+                                crate::block::blocks::powder_snow::collision_shape_for_entity(
+                                    entity, &pos,
+                                )
+                            {
+                                let shape = shape.at_pos(pos);
+                                if shape.intersects(bounding_box) {
+                                    collided = true;
+                                    collisions.push(shape);
+                                }
+                            }
+                        } else if block == &Block::LAVA || block == &Block::WATER {
+                            if has_liquid_collision {
+                                // Read the block above directly from `sections` to avoid re-entering
+                                // `read_chunk_sync` / `block_sections.read()` on the same chunk.
+                                let above_state = if ry + 1 < BlockPalette::SIZE {
+                                    section.get(rx, ry + 1, rz)
+                                } else {
+                                    sections
+                                        .get(sec_idx + 1)
+                                        .map_or(BlockStateId::AIR, |next| next.get(rx, 0, rz))
+                                };
+                                if let Some(shape) = Self::liquid_collision_shape_for_entity(
+                                    entity,
+                                    &pos,
+                                    state.id,
+                                    above_state,
+                                ) {
+                                    let shape = shape.at_pos(pos);
+                                    if shape.intersects(bounding_box) {
+                                        collided = true;
+                                        collisions.push(shape);
+                                    }
+                                }
+                            }
+                        } else if !state.collision_shapes.is_empty() {
+                            for shape in state.get_block_collision_shapes_at(&pos) {
+                                let shape = shape.at_pos(pos);
+                                if shape.intersects(bounding_box) {
+                                    collided = true;
+                                    collisions.push(shape);
+                                }
+                            }
+                        }
+                        if collided {
+                            positions.push((collisions.len(), pos));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn liquid_collision_shape_for_entity(
         entity: &dyn EntityBase,
-        world: &Self,
         position: &BlockPos,
         state_id: BlockStateId,
+        above_state_id: BlockStateId,
     ) -> Option<BoundingBox> {
         if pumpkin_data::block_properties::WaterLikeProperties::from_state_id(state_id).level != 0 {
             return None;
@@ -295,9 +398,10 @@ impl World {
         let mob = entity.get_mob()?;
         let shape = mob.liquid_collision_shape()?;
         let fluid = pumpkin_data::fluid::Fluid::from_state_id(state_id)?;
+        let above_fluid = pumpkin_data::fluid::Fluid::of_block_state(above_state_id);
         (entity.get_entity().is_above_shape(&shape, position)
             && mob.can_stand_on_fluid(fluid)
-            && !world.get_fluid(&position.up()).matches_type(fluid))
+            && !above_fluid.matches_type(fluid))
         .then_some(shape)
     }
 

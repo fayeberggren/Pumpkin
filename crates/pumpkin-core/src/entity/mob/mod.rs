@@ -3742,6 +3742,10 @@ pub trait Mob: EntityBase + Send + Sync {
         false
     }
 
+    fn mob_may_be_collidable(&self) -> bool {
+        false
+    }
+
     fn mob_max_passengers(&self) -> usize {
         1
     }
@@ -3837,6 +3841,10 @@ impl<T: Mob + Send + 'static> EntityBase for T {
 
     fn is_collidable(&self, entity: Option<&dyn EntityBase>) -> bool {
         self.mob_is_collidable(entity)
+    }
+
+    fn may_be_collidable(&self) -> bool {
+        self.mob_may_be_collidable()
     }
 
     fn max_passengers(&self) -> usize {

@@ -530,6 +530,10 @@ impl Mob for HappyGhastEntity {
         self.is_on_still_timeout()
     }
 
+    fn mob_may_be_collidable(&self) -> bool {
+        true
+    }
+
     fn travel(&self, caller: &dyn EntityBase) -> bool {
         let speed = (self
             .mob_entity

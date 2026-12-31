@@ -582,6 +582,10 @@ impl Mob for ShulkerEntity {
         self.mob_entity.living_entity.is_alive()
     }
 
+    fn mob_may_be_collidable(&self) -> bool {
+        true
+    }
+
     fn mob_can_push(&self) -> bool {
         false
     }

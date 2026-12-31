@@ -601,6 +601,8 @@ pub struct World {
     /// Check that a chunk has finished loading before using its data.
     pub active_chunks: RwLock<Arc<ActiveChunks>>,
     pub(crate) navigation_change_sequence: std::sync::atomic::AtomicU64,
+    /// Incremented on block state writes so explosions detect mid-blast terrain changes cheaply.
+    pub(crate) block_change_gen: std::sync::atomic::AtomicU64,
     /// Entities spawned by ticking entities, with their sequential order.
     tick_spawns: std::sync::Mutex<Vec<(u64, i32)>>,
     has_tick_spawns: std::sync::atomic::AtomicBool,
@@ -851,6 +853,7 @@ impl World {
             natural_spawn_chunk_cache: std::sync::Mutex::new(NaturalSpawnChunkCache::default()),
             active_chunks: RwLock::new(Arc::default()),
             navigation_change_sequence: std::sync::atomic::AtomicU64::new(0),
+            block_change_gen: std::sync::atomic::AtomicU64::new(0),
             tick_spawns: std::sync::Mutex::new(Vec::new()),
             has_tick_spawns: std::sync::atomic::AtomicBool::new(false),
             active_chunk_tracker: std::sync::Mutex::new(ActiveChunkTracker::default()),
@@ -2331,6 +2334,7 @@ impl World {
     }
 
     pub fn register_block_change(&self, position: BlockPos, block_state_id: BlockStateId) {
+        self.block_change_gen.fetch_add(1, Ordering::Release);
         self.unsent_block_changes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -5633,15 +5637,22 @@ impl World {
     }
 
     fn allow_entity_spawn(self: &Arc<Self>, entity: &dyn EntityBase) -> bool {
-        let mut event = crate::plugin::api::events::entity::entity_spawn::EntitySpawnEvent::new(
+        let Some(server) = self.server.upgrade() else {
+            return true;
+        };
+        if !server
+            .plugin_manager
+            .has_handlers::<crate::plugin::api::events::entity::entity_spawn::EntitySpawnEvent>()
+        {
+            return true;
+        }
+        let event = crate::plugin::api::events::entity::entity_spawn::EntitySpawnEvent::new(
             entity.get_entity().entity_id,
             entity.get_entity().entity_type.id.to_string(),
             entity.get_entity().pos.load(),
             self.clone(),
         );
-        if let Some(server) = self.server.upgrade() {
-            event = server.plugin_manager.fire_blocking(&server, event);
-        }
+        let event = server.plugin_manager.fire_blocking(&server, event);
         !event.cancelled
     }
 
@@ -6258,9 +6269,12 @@ impl World {
                         true
                     },
                 )?;
-                // Mark chunk dirty if it isn't already
-                if replaced_block_state_id != block_state_id && !chunk.is_dirty() {
-                    chunk.mark_dirty(true);
+                // Mark chunk dirty if it isn't already and bump world block-change epoch.
+                if replaced_block_state_id != block_state_id {
+                    self.block_change_gen.fetch_add(1, Ordering::Release);
+                    if !chunk.is_dirty() {
+                        chunk.mark_dirty(true);
+                    }
                 }
                 Some(BlockChange {
                     previous: replaced_block_state_id,
@@ -6296,6 +6310,10 @@ impl World {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "existing vanilla setBlock callback sequence with a local callback-ran flag"
+    )]
     fn on_block_state_set(
         self: &Arc<Self>,
         position: &BlockPos,
@@ -6346,6 +6364,7 @@ impl World {
             // A same-block update skips placement, so finish it with the latest state.
             block_state_id = current;
         }
+        let mut ran_callbacks = false;
         if is_new_block
             && old_block.has_block_entity()
             && !detach_before_callbacks(old_block, new_block)
@@ -6354,31 +6373,40 @@ impl World {
             if !flags.contains(BlockFlags::SKIP_BLOCK_ENTITY_REPLACED_CALLBACK) {
                 entity.pre_remove_side_effects(self, replaced_block_state_id);
                 entity.on_block_replaced(self, position);
+                ran_callbacks = true;
             }
             self.remove_block_entity(position);
         }
 
-        if is_new_block && (flags.contains(BlockFlags::NOTIFY_NEIGHBORS) || block_moved) {
-            self.block_registry.on_state_replaced(
-                self,
-                old_block,
+        if is_new_block
+            && (flags.contains(BlockFlags::NOTIFY_NEIGHBORS) || block_moved)
+            && let Some(pumpkin_block) = self.block_registry.get_pumpkin_block(old_block.id)
+        {
+            pumpkin_block.on_state_replaced(crate::block::OnStateReplacedArgs {
+                world: self,
+                block: old_block,
+                old_state_id: replaced_block_state_id,
                 position,
-                replaced_block_state_id,
-                block_moved,
+                moved: block_moved,
                 flags,
-            );
+            });
+            ran_callbacks = true;
         }
 
         if !flags.contains(BlockFlags::SKIP_BLOCK_ADDED_CALLBACK)
             && replaced_block_state_id != block_state_id
         {
-            self.on_block_placed(
-                position,
-                new_block,
-                block_state_id,
-                replaced_block_state_id,
-                block_moved,
-            );
+            // Plain air has neither a placed block callback nor a fluid placed callback.
+            if block_state_id != BlockStateId::AIR {
+                self.on_block_placed(
+                    position,
+                    new_block,
+                    block_state_id,
+                    replaced_block_state_id,
+                    block_moved,
+                );
+                ran_callbacks = true;
+            }
         } else if is_new_block
             && new_block.has_block_entity()
             && self.get_block_entity(position).is_none()
@@ -6395,8 +6423,9 @@ impl World {
                 });
         }
 
-        // Level.java setBlock
-        if self.get_block_state_id(position) == block_state_id {
+        // Level.java setBlock: skip the redundant chunk re-read when no callback could have
+        // overwritten the state we just wrote.
+        if !ran_callbacks || self.get_block_state_id(position) == block_state_id {
             if flags.contains(BlockFlags::NOTIFY_LISTENERS) {
                 self.send_block_updated(position, replaced_block_state_id, block_state_id);
             }
@@ -8100,6 +8129,7 @@ impl World {
     }
 
     pub async fn unload(self: &Arc<Self>) {
+        self.entity_index.clear_explosion_query_cache();
         let event =
             crate::plugin::api::events::world::world_load::WorldUnloadEvent::new(self.clone());
         if let Some(server) = self.server.upgrade() {

@@ -60,6 +60,31 @@ impl World {
             .collect()
     }
 
+    /// Cached sphere-pruned 3D box query for explosions; returns `(entities, players)` in
+    /// registry order. Callers skip `is_removed()` entries and apply exact sphere filtering.
+    pub(crate) fn get_all_for_explosion(
+        &self,
+        aabb: &BoundingBox,
+        center: Vector3<f64>,
+        radius_sq: f64,
+    ) -> crate::world::entities::ExplosionQueryResult {
+        let players = self.players.load_full();
+        self.entity_index
+            .query_explosion_box(&self.entities, &players, *aabb, center, radius_sq)
+    }
+
+    /// Entities whose `may_be_collidable()` is true and whose bounding box intersects `aabb`.
+    pub(crate) fn get_collidable_entities_at_box(
+        &self,
+        aabb: &BoundingBox,
+    ) -> Vec<Arc<dyn EntityBase>> {
+        let entities = self.entity_index.collidable(&self.entities, *aabb);
+        for entity in &entities {
+            entity_islands::check_reached(entity.get_entity().entity_id);
+        }
+        entities
+    }
+
     // Gets all non Player entities at a Box
     pub fn get_entities_at_box(&self, aabb: &BoundingBox) -> Vec<Arc<dyn EntityBase>> {
         self.entity_index

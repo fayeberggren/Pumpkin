@@ -222,6 +222,10 @@ impl EntityBase for CushionEntity {
         true
     }
 
+    fn may_be_collidable(&self) -> bool {
+        true
+    }
+
     fn write_custom_nbt(&self, nbt: &mut NbtCompound) {
         nbt.put_byte("Color", self.color() as i8);
     }
