@@ -88,6 +88,10 @@ impl EntityBase for TNTEntity {
         !self.get_entity().is_removed()
     }
 
+    fn is_explosion_push_only(&self) -> bool {
+        true
+    }
+
     /// Vanilla `PrimedTnt.addAdditionalSaveData`. Without it a chunk reload resets a
     /// nearly-detonated fuse and the TNT explodes late.
     fn write_custom_nbt(&self, nbt: &mut NbtCompound) {

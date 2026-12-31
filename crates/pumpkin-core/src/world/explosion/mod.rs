@@ -1,22 +1,24 @@
 use crate::block::blocks::beehive::BeehiveBlock;
-use std::sync::Arc;
+use std::cell::Cell;
+use std::sync::{Arc, LazyLock};
 
 use pumpkin_data::{
     Block, BlockState, BlockStateId, attributes::Attributes, damage::DamageType,
-    entity::EntityType, fluid::Fluid, item_stack::ItemStack, particle::Particle, sound::Sound,
+    entity::EntityType, fluid::Fluid, item_stack::ItemStack, particle::Particle, sound::Sound, tag,
 };
 use pumpkin_protocol::java::client::play::CAddEntityMotion;
 use pumpkin_util::math::{boundingbox::BoundingBox, position::BlockPos, vector3::Vector3};
+use pumpkin_util::random::{RandomImpl, xoroshiro128::Xoroshiro};
 use pumpkin_util::version::JavaMinecraftVersion;
 use pumpkin_world::world::BlockAccessor;
-use rand::seq::SliceRandom;
+use rand::RngExt;
 use rustc_hash::FxHashSet;
 
 use crate::{
     block::{
         ExplodeArgs, ExplosionRemoval, blocks::infested::InfestedBlock, finish_loot, roll_loot,
     },
-    entity::{Entity, EntityBase, item::ItemEntity, projectile::is_redirectable, tnt::TNTEntity},
+    entity::{EntityBase, item::ItemEntity, projectile::is_redirectable, tnt::TNTEntity},
     world::loot::LootContextParameters,
 };
 
@@ -25,11 +27,245 @@ use super::{BlockFlags, World};
 mod block_cache;
 mod damage_calculator;
 mod level;
+mod vectorised;
 
-use block_cache::ExplosionChunks;
+use block_cache::{
+    CachedRayBlock, DEFAULT_RAY_COST, ExplosionChunks, SectionGuardView, WIND_CHARGE_RAY_COST,
+    build_immune_tag_ray_cost, fast_floor_i32,
+};
+use damage_calculator::RayCostStrategy;
 pub use damage_calculator::{
     DefaultExplosionDamageCalculator, ExplosionDamageCalculator, SimpleExplosionDamageCalculator,
 };
+use vectorised::{simd_floor_i32, vectorised};
+
+pub(super) const RAY_STEP_DECAY: f32 = 0.225_000_01;
+
+type StackedKb = (&'static EntityType, [u64; 3], [u64; 6], Vector3<f64>);
+
+thread_local! {
+    static EXPLOSION_RNG: Cell<Option<Xoroshiro>> = const { Cell::new(None) };
+}
+
+fn shuffle_with_rng<T>(rng: &mut Xoroshiro, slice: &mut [T]) {
+    for i in (1..slice.len()).rev() {
+        let j = rng.next_bounded_i32((i + 1) as i32) as usize;
+        slice.swap(i, j);
+    }
+}
+
+/// Precomputed 0.3-block step vectors for the 1352 rays on the 16x16x16 cube surface.
+static RAY_STEPS: LazyLock<[Vector3<f64>; 1352]> = LazyLock::new(|| {
+    let mut steps = [Vector3::new(0.0, 0.0, 0.0); 1352];
+    let mut i = 0;
+    for x in 0..16 {
+        for y in 0..16 {
+            for z in 0..16 {
+                if x > 0 && x < 15 && y > 0 && y < 15 && z > 0 && z < 15 {
+                    continue;
+                }
+                let dir_x = f64::from(x) / 7.5 - 1.0;
+                let dir_y = f64::from(y) / 7.5 - 1.0;
+                let dir_z = f64::from(z) / 7.5 - 1.0;
+                let length = (dir_x * dir_x + dir_y * dir_y + dir_z * dir_z).sqrt();
+                steps[i] = Vector3::new(
+                    (dir_x / length) * 0.3,
+                    (dir_y / length) * 0.3,
+                    (dir_z / length) * 0.3,
+                );
+                i += 1;
+            }
+        }
+    }
+    steps
+});
+
+struct RayStepsSoa {
+    x: [f64; 1352],
+    y: [f64; 1352],
+    z: [f64; 1352],
+}
+
+static RAY_STEPS_SOA: LazyLock<RayStepsSoa> = LazyLock::new(|| {
+    let mut sx = [0.0f64; 1352];
+    let mut sy = [0.0f64; 1352];
+    let mut sz = [0.0f64; 1352];
+    for (i, step) in RAY_STEPS.iter().enumerate() {
+        sx[i] = step.x;
+        sy[i] = step.y;
+        sz[i] = step.z;
+    }
+    RayStepsSoa {
+        x: sx,
+        y: sy,
+        z: sz,
+    }
+});
+
+vectorised! {
+    /// 8-wide (`169 * 8 = 1352`) flat-grid ray march matching scalar IEEE-754 step math.
+    fn ray_march_flat_8x(
+        pos: Vector3<f64>,
+        grid: (&[BlockStateId], [i32; 3], usize),
+        center: (BlockPos, f32),
+        added_bits: &mut [u64],
+        cost_table: &[f32],
+        ray_h: &[f32; 1352],
+        positions: &mut Vec<BlockPos>,
+    ) {
+        let (states, [ox, oy, oz], side_usize) = grid;
+        let (center_pos, center_cost) = center;
+        let center_idx = (((center_pos.0.y - oy) as usize * side_usize
+            + (center_pos.0.z - oz) as usize)
+            * side_usize)
+            + (center_pos.0.x - ox) as usize;
+        let mut center_added = false;
+
+        let soa = &*RAY_STEPS_SOA;
+        let center_is_finite = center_cost.is_finite();
+        let center_not_nan = !center_cost.is_nan();
+
+        for group in 0..(1352 / 8) {
+            let base = group * 8;
+            let sx = [
+                soa.x[base],
+                soa.x[base + 1],
+                soa.x[base + 2],
+                soa.x[base + 3],
+                soa.x[base + 4],
+                soa.x[base + 5],
+                soa.x[base + 6],
+                soa.x[base + 7],
+            ];
+            let sy = [
+                soa.y[base],
+                soa.y[base + 1],
+                soa.y[base + 2],
+                soa.y[base + 3],
+                soa.y[base + 4],
+                soa.y[base + 5],
+                soa.y[base + 6],
+                soa.y[base + 7],
+            ];
+            let sz = [
+                soa.z[base],
+                soa.z[base + 1],
+                soa.z[base + 2],
+                soa.z[base + 3],
+                soa.z[base + 4],
+                soa.z[base + 5],
+                soa.z[base + 6],
+                soa.z[base + 7],
+            ];
+
+            let mut h = [0.0f32; 8];
+            let mut active = 0u8;
+            for lane in 0..8 {
+                let mut hl = ray_h[base + lane];
+                if hl <= 0.0 {
+                    continue;
+                }
+                if center_is_finite {
+                    hl -= center_cost;
+                }
+                if center_not_nan && hl > 0.0 && !center_added {
+                    center_added = true;
+                    added_bits[center_idx >> 6] |= 1u64 << (center_idx & 63);
+                    positions.push(center_pos);
+                }
+                hl -= RAY_STEP_DECAY;
+                h[lane] = hl;
+                if hl > 0.0 {
+                    active |= 1u8 << lane;
+                }
+            }
+            if active == 0 {
+                continue;
+            }
+
+            let mut px = [0.0f64; 8];
+            let mut py = [0.0f64; 8];
+            let mut pz = [0.0f64; 8];
+            for lane in 0..8 {
+                px[lane] = pos.x + sx[lane];
+                py[lane] = pos.y + sy[lane];
+                pz[lane] = pos.z + sz[lane];
+            }
+            let mut last_idx = [center_idx; 8];
+            let mut last_cost_sub = [if center_is_finite { center_cost } else { 0.0f32 }; 8];
+
+            while active != 0 {
+                let mut ix = [0usize; 8];
+                let mut iy = [0usize; 8];
+                let mut iz = [0usize; 8];
+                let mut idx = [0usize; 8];
+                let mut changed_mask = 0u8;
+                for lane in 0..8 {
+                    ix[lane] = (simd_floor_i32::<HW_FLOOR>(px[lane]) - ox) as usize;
+                    iy[lane] = (simd_floor_i32::<HW_FLOOR>(py[lane]) - oy) as usize;
+                    iz[lane] = (simd_floor_i32::<HW_FLOOR>(pz[lane]) - oz) as usize;
+                    let cur = (iy[lane] * side_usize + iz[lane]) * side_usize + ix[lane];
+                    idx[lane] = cur;
+                    if cur != last_idx[lane] {
+                        changed_mask |= 1u8 << lane;
+                    }
+                }
+
+                // Lanes still in the same voxel reuse their cached step cost without memory loads.
+                let same_mask = active & !changed_mask;
+                for lane in 0..8 {
+                    if (same_mask & (1u8 << lane)) != 0 {
+                        h[lane] -= last_cost_sub[lane];
+                    }
+                }
+
+                let mut bits = active & changed_mask;
+                while bits != 0 {
+                    let lane = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let cur_idx = idx[lane];
+                    last_idx[lane] = cur_idx;
+                    let st = states[cur_idx];
+                    if st == BlockStateId::AIR {
+                        last_cost_sub[lane] = 0.0;
+                    } else {
+                        let c = cost_table[usize::from(st.as_u16())];
+                        if c.is_finite() {
+                            last_cost_sub[lane] = c;
+                            h[lane] -= c;
+                        } else {
+                            last_cost_sub[lane] = 0.0;
+                        }
+                        if !c.is_nan() && h[lane] > 0.0 {
+                            let word = cur_idx >> 6;
+                            let mask = 1u64 << (cur_idx & 63);
+                            if (added_bits[word] & mask) == 0 {
+                                added_bits[word] |= mask;
+                                positions.push(BlockPos::new(
+                                    ox + ix[lane] as i32,
+                                    oy + iy[lane] as i32,
+                                    oz + iz[lane] as i32,
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                let mut next_active = 0u8;
+                for lane in 0..8 {
+                    px[lane] += sx[lane];
+                    py[lane] += sy[lane];
+                    pz[lane] += sz[lane];
+                    h[lane] -= RAY_STEP_DECAY;
+                    if h[lane] > 0.0 && (active & (1u8 << lane)) != 0 {
+                        next_active |= 1u8 << lane;
+                    }
+                }
+                active = next_active;
+            }
+        }
+    }
+}
 
 /// Defines the type of explosion interaction with the world.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,28 +290,34 @@ pub enum BlockInteraction {
     TriggerBlock,
 }
 
+#[inline]
+const fn bbox_to_bits(bbox: &BoundingBox) -> [u64; 6] {
+    [
+        bbox.min.x.to_bits(),
+        bbox.min.y.to_bits(),
+        bbox.min.z.to_bits(),
+        bbox.max.x.to_bits(),
+        bbox.max.y.to_bits(),
+        bbox.max.z.to_bits(),
+    ]
+}
+
+#[inline]
+fn apply_push_only(entity_base: &dyn EntityBase, knockback: Vector3<f64>) {
+    let entity = entity_base.get_entity();
+    entity.velocity.add(knockback);
+    if !entity
+        .velocity_dirty
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        entity
+            .velocity_dirty
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 fn is_wind_charge(entity_type: &EntityType) -> bool {
     entity_type == &EntityType::WIND_CHARGE || entity_type == &EntityType::BREEZE_WIND_CHARGE
-}
-
-/// How a block slows a ray down.
-#[derive(Clone, Copy)]
-enum RayResistance {
-    /// Air without fluid: the ray only pays its step and never explodes it.
-    Empty,
-    /// A block the calculator gives no resistance: free, but it can explode.
-    Free,
-    Resists(f32),
-}
-
-/// What a ray learned about the block it is in, reused while its steps stay in that block.
-struct RayCell {
-    pos: BlockPos,
-    block: &'static Block,
-    resistance: RayResistance,
-    protects_rail: bool,
-    /// Already in the exploded positions, from an earlier step of this ray.
-    added: bool,
 }
 
 pub struct Explosion<'a> {
@@ -270,8 +512,13 @@ impl<'a> Explosion<'a> {
         self.sound
     }
 
-    fn protects_rail(&self, world: &World, pos: &BlockPos, block: &Block) -> bool {
-        self.preserve_rails && (Self::is_rail(block) || Self::is_rail(world.get_block(&pos.up())))
+    fn protects_rail(
+        &self,
+        blocks: &(impl BlockAccessor + ?Sized),
+        pos: &BlockPos,
+        block: &Block,
+    ) -> bool {
+        self.preserve_rails && (Self::is_rail(block) || Self::is_rail(blocks.get_block(&pos.up())))
     }
 
     fn is_rail(block: &Block) -> bool {
@@ -282,124 +529,313 @@ impl<'a> Explosion<'a> {
     }
 
     /// Vanilla `calculateExplodedPositions`, shuffled like `interactWithBlocks`.
-    fn get_blocks_to_destroy(&self, world: &World, blocks: &ExplosionChunks<'_>) -> Vec<BlockPos> {
+    fn get_blocks_to_destroy(
+        &self,
+        world: &World,
+        blocks: &mut ExplosionChunks<'_>,
+    ) -> Vec<BlockPos> {
+        let mut rng = EXPLOSION_RNG
+            .take()
+            .unwrap_or_else(|| Xoroshiro::from_seed(rand::rng().random::<u64>()));
         // TODO: vanilla rolls from `level.random`; same odds, not seed-reproducible.
-        let positions = self.exploded_positions(world, blocks, rand::random::<f32>);
-        let mut positions: Vec<_> = positions.into_iter().collect();
+        let mut positions = self.exploded_positions_vec(world, blocks, || rng.next_f32());
         // TODO: vanilla shuffles with `level.random`, same odds, not seed-reproducible.
-        positions.shuffle(&mut rand::rng());
+        shuffle_with_rng(&mut rng, &mut positions);
+        EXPLOSION_RNG.set(Some(rng));
         positions
     }
 
     /// The ray march of `calculateExplodedPositions`; `ray_roll` gives each ray's random draw.
-    ///
-    /// A ray takes steps of 0.3, about three per block. A step in the block the previous step
-    /// was in costs what that one did (blocks don't change while rays march), so the block,
-    /// its fluid and its resistance are read once per block, not once per step, as in Horizon.
+    /// Kept as a set-returning entry point for parity tests.
+    #[cfg(test)]
     fn exploded_positions(
         &self,
         world: &World,
-        blocks: &ExplosionChunks<'_>,
-        mut ray_roll: impl FnMut() -> f32,
+        blocks: &mut ExplosionChunks<'_>,
+        ray_roll: impl FnMut() -> f32,
     ) -> FxHashSet<BlockPos> {
-        let mut positions = FxHashSet::default();
+        self.exploded_positions_vec(world, blocks, ray_roll)
+            .into_iter()
+            .collect()
+    }
+
+    /// Resolves a static ray-cost table when this explosion's resistance and eligibility rules
+    /// depend solely on `BlockStateId` (default explosions, wind charges, and simple calculators).
+    fn static_ray_cost_table(&self) -> Option<std::borrow::Cow<'static, [f32]>> {
+        if self.preserve_rails {
+            return None;
+        }
+        if let Some(calc) = &self.damage_calculator {
+            return match calc.ray_cost_strategy()? {
+                RayCostStrategy::Default
+                | RayCostStrategy::Simple {
+                    explodes_blocks: true,
+                    immune_blocks: None,
+                } => Some(std::borrow::Cow::Borrowed(&*DEFAULT_RAY_COST)),
+                RayCostStrategy::Simple {
+                    explodes_blocks: false,
+                    ..
+                } => Some(std::borrow::Cow::Borrowed(&[])),
+                RayCostStrategy::Simple {
+                    explodes_blocks: true,
+                    immune_blocks: Some(immune_tag),
+                } => {
+                    if immune_tag.name()
+                        == tag::Block::MINECRAFT_BLOCKS_WIND_CHARGE_EXPLOSIONS.name()
+                    {
+                        Some(std::borrow::Cow::Borrowed(&*WIND_CHARGE_RAY_COST))
+                    } else {
+                        Some(std::borrow::Cow::Owned(
+                            build_immune_tag_ray_cost(immune_tag).into_vec(),
+                        ))
+                    }
+                }
+            };
+        }
+        if self
+            .source
+            .is_some_and(EntityBase::has_custom_explosion_resistance)
+        {
+            return None;
+        }
+        Some(std::borrow::Cow::Borrowed(&*DEFAULT_RAY_COST))
+    }
+
+    /// The ray march of `calculateExplodedPositions`, returning unique affected block positions.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches fast static-cost and custom-calculator ray marches from one entry point"
+    )]
+    fn exploded_positions_vec(
+        &self,
+        world: &World,
+        blocks: &mut ExplosionChunks<'_>,
+        mut ray_roll: impl FnMut() -> f32,
+    ) -> Vec<BlockPos> {
+        if !self.power.is_finite() || self.power <= 0.0 || blocks.is_all_air() {
+            return Vec::new();
+        }
+        let center_pos = BlockPos::new(
+            fast_floor_i32(self.pos.x),
+            fast_floor_i32(self.pos.y),
+            fast_floor_i32(self.pos.z),
+        );
+        if !world.is_in_build_limit(center_pos) {
+            return Vec::new();
+        }
+
+        if let Some(cost_table) = self.static_ray_cost_table() {
+            if cost_table.is_empty() {
+                return Vec::new();
+            }
+            let center_cost = cost_table[usize::from(blocks.state_id(&center_pos).as_u16())];
+            if center_cost.is_finite() && self.power * 1.0f32.mul_add(0.6, 0.7) - center_cost <= 0.0
+            {
+                return Vec::new();
+            }
+            if let Some(positions) = self.exploded_positions_flat(
+                world,
+                blocks,
+                center_pos,
+                center_cost,
+                &cost_table,
+                &mut ray_roll,
+            ) {
+                return positions;
+            }
+            // High-power blasts outside `BlockCache::MAX_SIDE` march directly over held chunk sections.
+            let mut ray_h = [0.0f32; 1352];
+            for slot in &mut ray_h {
+                *slot = self.power * ray_roll().mul_add(0.6, 0.7);
+            }
+            let view = SectionGuardView::acquire(blocks);
+            return view.exploded_positions(
+                self.pos,
+                self.power,
+                center_pos,
+                center_cost,
+                &cost_table,
+                &RAY_STEPS,
+                &ray_h,
+            );
+        }
 
         let default_calc = DefaultExplosionDamageCalculator;
         let calc: &dyn ExplosionDamageCalculator = match &self.damage_calculator {
             Some(c) => c.as_ref(),
             None => &default_calc,
         };
-        blocks.next_pass();
+        blocks.next_ray_pass();
 
-        for x in 0..16 {
-            for y in 0..16 {
-                for z in 0..16 {
-                    if x > 0 && x < 15 && y > 0 && y < 15 && z > 0 && z < 15 {
-                        continue;
+        // If the strongest possible ray (`rand == 1.0`) dies in the center block, all 1352 rays stop on step 0.
+        let (center_cell, _) = blocks.ray_block(&center_pos, |b| {
+            self.compute_ray_block(world, b, calc, center_pos)
+        });
+        if center_cell.cost.is_finite()
+            && self.power * 1.0f32.mul_add(0.6, 0.7) - center_cell.cost <= 0.0
+        {
+            return Vec::new();
+        }
+
+        blocks.ensure_snapshot();
+
+        let mut positions = Vec::new();
+        // Fallback dedup set for blocks outside `BlockCache::MAX_SIDE`.
+        let mut overflow: Option<FxHashSet<BlockPos>> = None;
+
+        for step in RAY_STEPS.iter() {
+            let mut pos_x = self.pos.x;
+            let mut pos_y = self.pos.y;
+            let mut pos_z = self.pos.z;
+
+            let random_val = ray_roll();
+            let mut h = self.power * random_val.mul_add(0.6, 0.7);
+            let mut last_pos = BlockPos::new(i32::MIN, i32::MIN, i32::MIN);
+            let mut last_cell = CachedRayBlock {
+                cost: f32::NAN,
+                protects_rail: false,
+                added: false,
+            };
+            let mut last_cache_idx: Option<usize> = None;
+
+            while h > 0.0 {
+                let block_pos = BlockPos::new(
+                    fast_floor_i32(pos_x),
+                    fast_floor_i32(pos_y),
+                    fast_floor_i32(pos_z),
+                );
+
+                if !world.is_in_build_limit(block_pos) {
+                    break;
+                }
+
+                if block_pos != last_pos {
+                    let (cached, cache_idx) = blocks.ray_block(&block_pos, |b| {
+                        self.compute_ray_block(world, b, calc, block_pos)
+                    });
+                    last_pos = block_pos;
+                    last_cell = cached;
+                    last_cache_idx = cache_idx;
+                }
+
+                if !last_cell.cost.is_nan() {
+                    if last_cell.cost.is_finite() {
+                        h -= last_cell.cost;
                     }
 
-                    let mut dir_x = f64::from(x) / 7.5 - 1.0;
-                    let mut dir_y = f64::from(y) / 7.5 - 1.0;
-                    let mut dir_z = f64::from(z) / 7.5 - 1.0;
-
-                    let length = (dir_x * dir_x + dir_y * dir_y + dir_z * dir_z).sqrt();
-                    dir_x /= length;
-                    dir_y /= length;
-                    dir_z /= length;
-
-                    let mut pos_x = self.pos.x;
-                    let mut pos_y = self.pos.y;
-                    let mut pos_z = self.pos.z;
-
-                    let random_val = ray_roll();
-                    let mut h = self.power * random_val.mul_add(0.6, 0.7);
-                    let mut cell: Option<RayCell> = None;
-
-                    while h > 0.0 {
-                        let block_pos = BlockPos::floored(pos_x, pos_y, pos_z);
-
-                        if !world.is_in_build_limit(block_pos) {
-                            break;
+                    if h > 0.0
+                        && !last_cell.added
+                        && !last_cell.protects_rail
+                        && calc.should_block_explode(
+                            self,
+                            world,
+                            &block_pos,
+                            blocks.get_block(&block_pos),
+                            h,
+                        )
+                    {
+                        if let Some(idx) = last_cache_idx {
+                            blocks.mark_ray_block_added(idx);
+                            positions.push(block_pos);
+                        } else if overflow
+                            .get_or_insert_with(FxHashSet::default)
+                            .insert(block_pos)
+                        {
+                            positions.push(block_pos);
                         }
-
-                        if cell.as_ref().is_some_and(|cell| cell.pos != block_pos) {
-                            cell = None;
-                        }
-                        let cell = cell.get_or_insert_with(|| {
-                            self.explosion_cell(world, blocks, calc, block_pos)
-                        });
-
-                        if !matches!(cell.resistance, RayResistance::Empty) {
-                            if let RayResistance::Resists(resistance) = cell.resistance {
-                                h -= (resistance + 0.3) * 0.3;
-                            }
-
-                            if h > 0.0
-                                && !cell.added
-                                && !cell.protects_rail
-                                && calc.should_block_explode(self, world, &block_pos, cell.block, h)
-                            {
-                                positions.insert(block_pos);
-                                cell.added = true;
-                            }
-                        }
-
-                        pos_x += dir_x * 0.3;
-                        pos_y += dir_y * 0.3;
-                        pos_z += dir_z * 0.3;
-                        h -= 0.225_000_01;
+                        last_cell.added = true;
                     }
                 }
+
+                pos_x += step.x;
+                pos_y += step.y;
+                pos_z += step.z;
+                h -= RAY_STEP_DECAY;
             }
         }
 
         positions
     }
 
-    /// Reads the block a ray step is in: its resistance to this explosion and whether the
-    /// rails rule spares it.
-    fn explosion_cell(
+    /// Flat-grid ray march using a static cost table and `u64` dedup bitset.
+    /// Returns `None` if rays could leave the cached cube or world build limits.
+    fn exploded_positions_flat(
+        &self,
+        world: &World,
+        blocks: &mut ExplosionChunks<'_>,
+        center_pos: BlockPos,
+        center_cost: f32,
+        cost_table: &[f32],
+        ray_roll: &mut impl FnMut() -> f32,
+    ) -> Option<Vec<BlockPos>> {
+        let grid = blocks.flat_voxel_grid()?;
+        let [ox, oy, oz] = grid.origin;
+        let side = grid.side;
+        let side_usize = side as usize;
+        let max_reach = (f64::from(self.power) * 1.3 / f64::from(RAY_STEP_DECAY) + 2.0) * 0.3;
+
+        let min_x = fast_floor_i32(self.pos.x - max_reach);
+        let max_x = fast_floor_i32(self.pos.x + max_reach);
+        let min_y = fast_floor_i32(self.pos.y - max_reach);
+        let max_y = fast_floor_i32(self.pos.y + max_reach);
+        let min_z = fast_floor_i32(self.pos.z - max_reach);
+        let max_z = fast_floor_i32(self.pos.z + max_reach);
+
+        if min_y < world.get_bottom_y()
+            || max_y > world.get_top_y()
+            || min_x < ox
+            || max_x >= ox + side
+            || min_y < oy
+            || max_y >= oy + side
+            || min_z < oz
+            || max_z >= oz + side
+            || !World::is_valid_horizontally(BlockPos::new(min_x, 0, min_z))
+            || !World::is_valid_horizontally(BlockPos::new(max_x, 0, max_z))
+        {
+            return None;
+        }
+
+        let states = grid.states;
+        let added_bits = grid.added_bits;
+        let mut ray_h = [0.0f32; 1352];
+        for slot in &mut ray_h {
+            *slot = self.power * ray_roll().mul_add(0.6, 0.7);
+        }
+        let mut positions = Vec::with_capacity(128);
+        ray_march_flat_8x(
+            self.pos,
+            (states, [ox, oy, oz], side_usize),
+            (center_pos, center_cost),
+            added_bits,
+            cost_table,
+            &ray_h,
+            &mut positions,
+        );
+
+        Some(positions)
+    }
+
+    /// Resolves block state, fluid resistance and rail protection once per block for a ray march.
+    fn compute_ray_block(
         &self,
         world: &World,
         blocks: &ExplosionChunks<'_>,
         calc: &dyn ExplosionDamageCalculator,
         block_pos: BlockPos,
-    ) -> RayCell {
+    ) -> CachedRayBlock {
         let state_id = blocks.state_id(&block_pos);
         let (block, state) = BlockState::from_id_with_block(state_id);
         let (_fluid, fluid_state) = Fluid::fluid_state_of(state_id);
 
         if state.is_air() && fluid_state.is_empty {
-            return RayCell {
-                pos: block_pos,
-                block,
-                resistance: RayResistance::Empty,
+            return CachedRayBlock {
+                cost: f32::NAN,
                 protects_rail: false,
                 added: false,
             };
         }
 
-        let protects_rail = self.protects_rail(world, &block_pos, block);
+        let protects_rail = self.protects_rail(blocks, &block_pos, block);
         let resistance = if protects_rail {
             Some(0.0)
         } else {
@@ -414,135 +850,280 @@ impl<'a> Explosion<'a> {
             }
             _ => resistance,
         };
-        RayCell {
-            pos: block_pos,
-            block,
-            resistance: resistance.map_or(RayResistance::Free, RayResistance::Resists),
+        let cost = resistance.map_or(f32::NEG_INFINITY, |r| (r + 0.3) * 0.3);
+        CachedRayBlock {
+            cost,
             protects_rail,
             added: false,
         }
     }
 
-    fn damage_entities(&self, world: &Arc<World>, blocks: &ExplosionChunks<'_>) {
-        // Explosion is too small
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles stacked push-only fast path and stateful entities in one registry-ordered pass"
+    )]
+    fn damage_entities(&self, world: &Arc<World>, blocks: &mut ExplosionChunks<'_>) {
         if self.power < 1.0e-5 {
             return;
         }
 
         let radius = self.power as f64 * 2.0;
-        let min_x = (self.pos.x - radius - 1.0).floor() as i32;
-        let max_x = (self.pos.x + radius + 1.0).floor() as i32;
-        let min_y = (self.pos.y - radius - 1.0).floor() as i32;
-        let max_y = (self.pos.y + radius + 1.0).floor() as i32;
-        let min_z = (self.pos.z - radius - 1.0).floor() as i32;
-        let max_z = (self.pos.z + radius + 1.0).floor() as i32;
+        let radius_sq_reject = radius * radius * 1.000_000_1;
+        let min_x = fast_floor_i32(self.pos.x - radius - 1.0);
+        let max_x = fast_floor_i32(self.pos.x + radius + 1.0);
+        let min_y = fast_floor_i32(self.pos.y - radius - 1.0);
+        let max_y = fast_floor_i32(self.pos.y + radius + 1.0);
+        let min_z = fast_floor_i32(self.pos.z - radius - 1.0);
+        let max_z = fast_floor_i32(self.pos.z + radius + 1.0);
 
         let search_box = BoundingBox::new(
             Vector3::new(min_x as f64, min_y as f64, min_z as f64),
             Vector3::new(max_x as f64, max_y as f64, max_z as f64),
         );
 
-        let entities = world.get_all_at_box(&search_box);
+        let (entities, players) =
+            world.get_all_for_explosion(&search_box, self.pos, radius_sq_reject);
+        if entities.is_empty() && players.is_empty() {
+            return;
+        }
 
+        let is_default_calc = self.damage_calculator.is_none();
         let default_calc = DefaultExplosionDamageCalculator;
         let calc: &dyn ExplosionDamageCalculator = match &self.damage_calculator {
             Some(c) => c.as_ref(),
             None => &default_calc,
         };
 
-        for entity_base in entities {
+        blocks.sync_with_world();
+        blocks.prepare_exposure_cache();
+
+        let mut last_exposure: Option<([u64; 6], f32)> = None;
+        let mut last_stacked_kb: Option<StackedKb> = None;
+        let mut observed_block_gen = world
+            .block_change_gen
+            .load(std::sync::atomic::Ordering::Acquire);
+        let source_entity_id = self.source.map(|s| s.get_entity().entity_id);
+        let check_teams = self.source.is_some()
+            && world
+                .scoreboard_has_teams
+                .load(std::sync::atomic::Ordering::Relaxed);
+
+        let player_refs = players.iter().map(|p| p.as_ref() as &dyn EntityBase);
+        for entity_base in entities.iter().map(Arc::as_ref).chain(player_refs) {
             let entity = entity_base.get_entity();
-            if entity_base.ignore_explosion(self, world) {
+            if entity.is_removed() {
+                continue;
+            }
+            if source_entity_id == Some(entity.entity_id) {
                 continue;
             }
 
-            // Skip spectators (no damage, no knockback)
-            if entity_base.is_spectator() {
-                continue;
-            }
-
-            if self
-                .source
-                .is_some_and(|source| source.get_entity().entity_id == entity.entity_id)
+            // Passive push-only entities reuse knockback when consecutive entries share type, pos, and bbox.
+            if is_default_calc
+                && entity_base.is_explosion_push_only()
+                && !entity.has_vehicle()
+                && !entity.has_passengers()
             {
+                let pos = entity.pos.load();
+                let pos_bits = [pos.x.to_bits(), pos.y.to_bits(), pos.z.to_bits()];
+                let cur_block_gen = world
+                    .block_change_gen
+                    .load(std::sync::atomic::Ordering::Acquire);
+                if cur_block_gen == observed_block_gen
+                    && let Some((prev_ty, prev_pos, prev_bbox, prev_kb)) = last_stacked_kb
+                    && prev_ty == entity.entity_type
+                    && prev_pos == pos_bits
+                {
+                    let bbox = entity.bounding_box.load();
+                    if prev_bbox == bbox_to_bits(&bbox) {
+                        crate::world::entities::entity_islands::check_reached(entity.entity_id);
+                        apply_push_only(entity_base, prev_kb);
+                        continue;
+                    }
+                }
+
+                let dist_sq = pos.squared_distance_to_vec(&self.pos);
+                if dist_sq > radius_sq_reject {
+                    continue;
+                }
+                let distance = dist_sq.sqrt() / radius;
+                if distance > 1.0 {
+                    continue;
+                }
+                crate::world::entities::entity_islands::check_reached(entity.entity_id);
+                if cur_block_gen != observed_block_gen {
+                    observed_block_gen = cur_block_gen;
+                    if blocks.sync_with_world() {
+                        last_exposure = None;
+                    }
+                    blocks.prepare_exposure_cache();
+                }
+                let bbox = entity.bounding_box.load();
+                let bbox_bits = bbox_to_bits(&bbox);
+                let exposure =
+                    self.resolve_entity_exposure(&bbox, bbox_bits, blocks, &mut last_exposure)
+                        as f64;
+                let dir_pos = if entity.entity_type == &EntityType::TNT {
+                    pos
+                } else {
+                    entity.get_eye_pos()
+                };
+                let knockback = (dir_pos - self.pos).normalize() * ((1.0 - distance) * exposure);
+                last_stacked_kb = Some((entity.entity_type, pos_bits, bbox_bits, knockback));
+                apply_push_only(entity_base, knockback);
                 continue;
             }
 
-            let distance = (entity.pos.load().squared_distance_to_vec(&self.pos)).sqrt() / radius;
+            let pos = entity.pos.load();
+            let dist_sq = pos.squared_distance_to_vec(&self.pos);
+            if dist_sq > radius_sq_reject {
+                continue;
+            }
+            crate::world::entities::entity_islands::check_reached(entity.entity_id);
+
+            if entity_base.ignore_explosion(self, world) || entity_base.is_spectator() {
+                continue;
+            }
+
+            let distance = dist_sq.sqrt() / radius;
             if distance > 1.0 {
                 continue;
             }
 
-            let should_damage = calc.should_damage_entity(self, entity_base.as_ref());
-            let knockback_multiplier = calc.get_knockback_multiplier(entity_base.as_ref()) as f64;
-
+            let should_damage = calc.should_damage_entity(self, entity_base);
+            let knockback_multiplier = calc.get_knockback_multiplier(entity_base) as f64;
             let exposure = if !should_damage && knockback_multiplier == 0.0 {
                 0.0
             } else {
-                // Hurting or pushing the previous entity may have changed blocks.
-                blocks.next_pass();
-                Self::calculate_exposure(&self.pos, entity, blocks) as f64
-            };
-
-            // No exposure still deals the formula's flat 1 damage, like vanilla.
-            if should_damage
-                && self
-                    .source
-                    .is_none_or(|source| source.do_teams_allow_damage(entity_base.as_ref()))
-            {
-                let damage =
-                    calc.get_entity_damage_amount(self, entity_base.as_ref(), exposure as f32);
-                entity_base.damage_with_context(
-                    entity_base.as_ref(),
-                    damage,
-                    self.damage_type(),
-                    None,
-                    self.source,
-                    self.indirect_source(),
-                );
-            }
-
-            // Calculate and apply knockback
-            let dir_pos = if entity.entity_type == &EntityType::TNT {
-                entity.pos.load()
-            } else {
-                entity.get_eye_pos()
-            };
-            let direction = (dir_pos - self.pos).normalize();
-
-            // Vanilla's `RangedAttribute` keeps this in 0..=1, Pumpkin's attribute values are unclamped.
-            let knockback_resistance = entity_base.get_living_entity().map_or(0.0, |living| {
-                living
-                    .get_attribute_value(&Attributes::EXPLOSION_KNOCKBACK_RESISTANCE)
-                    .clamp(0.0, 1.0)
-            });
-            let knockback_power =
-                (1.0 - distance) * exposure * knockback_multiplier * (1.0 - knockback_resistance);
-            let knockback = direction * knockback_power;
-            // Vanilla `isPushedByExplosions`: passengers and creative flyers get no knockback.
-            // Wind charges ignore the impulse but still participate in owner redirection.
-            let pushed = entity_base.accepts_push_impulses()
-                && !is_wind_charge(entity.entity_type)
-                && !entity.has_vehicle()
-                && !entity_base
-                    .get_player()
-                    .is_some_and(|player| player.is_creative() && player.is_flying());
-            if pushed {
-                // A living entity's goes through `EntityKnockbackEvent`
-                let knockback = if entity_base.get_living_entity().is_some() {
-                    entity.fire_knockback_events(knockback_power, knockback, None)
-                } else {
-                    Some(knockback)
-                };
-                if let Some(knockback) = knockback
-                    && entity_base.accepts_push_impulses()
-                {
-                    Self::push(entity_base.as_ref(), knockback);
+                let cur_block_gen = world
+                    .block_change_gen
+                    .load(std::sync::atomic::Ordering::Acquire);
+                if cur_block_gen != observed_block_gen {
+                    observed_block_gen = cur_block_gen;
+                    if blocks.sync_with_world() {
+                        last_exposure = None;
+                    }
+                    blocks.prepare_exposure_cache();
                 }
-            }
-
-            self.on_explosion_hit(entity_base.as_ref());
+                let bbox = entity.bounding_box.load();
+                self.resolve_entity_exposure(&bbox, bbox_to_bits(&bbox), blocks, &mut last_exposure)
+                    as f64
+            };
+            self.apply_stateful_entity(
+                entity_base,
+                pos,
+                distance,
+                exposure,
+                calc,
+                should_damage,
+                knockback_multiplier,
+                check_teams,
+            );
         }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "applies vanilla damage, knockback, and hit hooks with precomputed distance and exposure"
+    )]
+    fn apply_stateful_entity(
+        &self,
+        entity_base: &dyn EntityBase,
+        pos: Vector3<f64>,
+        distance: f64,
+        exposure: f64,
+        calc: &dyn ExplosionDamageCalculator,
+        should_damage: bool,
+        knockback_multiplier: f64,
+        check_teams: bool,
+    ) {
+        let entity = entity_base.get_entity();
+        // No exposure still deals the formula's flat 1 damage, like vanilla.
+        if should_damage
+            && (!check_teams
+                || self
+                    .source
+                    .is_none_or(|source| source.do_teams_allow_damage(entity_base)))
+            && !entity_base.is_explosion_push_only()
+        {
+            let damage = calc.get_entity_damage_amount(self, entity_base, exposure as f32);
+            entity_base.damage_with_context(
+                entity_base,
+                damage,
+                self.damage_type(),
+                None,
+                self.source,
+                self.indirect_source(),
+            );
+        }
+
+        let dir_pos = if entity.entity_type == &EntityType::TNT {
+            pos
+        } else {
+            entity.get_eye_pos()
+        };
+        let direction = (dir_pos - self.pos).normalize();
+
+        // Vanilla's `RangedAttribute` keeps this in 0..=1, Pumpkin's attribute values are unclamped.
+        let knockback_resistance = entity_base.get_living_entity().map_or(0.0, |living| {
+            living
+                .get_attribute_value(&Attributes::EXPLOSION_KNOCKBACK_RESISTANCE)
+                .clamp(0.0, 1.0)
+        });
+        let knockback_power =
+            (1.0 - distance) * exposure * knockback_multiplier * (1.0 - knockback_resistance);
+        let knockback = direction * knockback_power;
+        // Vanilla `isPushedByExplosions`: passengers and creative flyers get no knockback.
+        // Wind charges ignore the impulse but still participate in owner redirection.
+        let pushed = entity_base.accepts_push_impulses()
+            && !is_wind_charge(entity.entity_type)
+            && !entity.has_vehicle()
+            && !entity_base
+                .get_player()
+                .is_some_and(|player| player.is_creative() && player.is_flying());
+        if pushed {
+            let knockback = if entity_base.get_living_entity().is_some() {
+                entity.fire_knockback_events(knockback_power, knockback, None)
+            } else {
+                Some(knockback)
+            };
+            if let Some(knockback) = knockback
+                && entity_base.accepts_push_impulses()
+            {
+                Self::push(entity_base, knockback);
+            }
+        }
+
+        self.on_explosion_hit(entity_base);
+    }
+
+    fn resolve_entity_exposure(
+        &self,
+        bbox: &BoundingBox,
+        bbox_bits: [u64; 6],
+        blocks: &mut ExplosionChunks<'_>,
+        last_exposure: &mut Option<([u64; 6], f32)>,
+    ) -> f32 {
+        if let Some((prev_bits, prev_val)) = *last_exposure
+            && prev_bits == bbox_bits
+        {
+            return prev_val;
+        }
+        let valid_box =
+            bbox.max.x >= bbox.min.x && bbox.max.y >= bbox.min.y && bbox.max.z >= bbox.min.z;
+        if valid_box && let Some(exact) = blocks.fast_exposure_oracle(&self.pos, bbox) {
+            *last_exposure = Some((bbox_bits, exact));
+            return exact;
+        }
+        let val = blocks.cached_exposure(&self.pos, bbox, bbox_bits, |blocks| {
+            blocks.ensure_exposure_oracle();
+            if valid_box && let Some(exact) = blocks.fast_exposure_oracle(&self.pos, bbox) {
+                return exact;
+            }
+            blocks.calculate_exposure_flat(&self.pos, bbox)
+        });
+        *last_exposure = Some((bbox_bits, val));
+        val
     }
 
     /// A player moves what it controls itself, so it gets the impulse to add instead.
@@ -550,13 +1131,23 @@ impl<'a> Explosion<'a> {
         let controller = entity_base.get_controlling_passenger();
         let controller = controller.as_deref().unwrap_or(entity_base);
         let entity = entity_base.get_entity();
-        if let Some(player) = controller.get_player()
-            && player.client.java_version() >= JavaMinecraftVersion::V_26_4
-        {
-            player
-                .try_send_client_packet(&CAddEntityMotion::new(entity.entity_id.into(), knockback));
+        if let Some(player) = controller.get_player() {
+            if player.client.java_version() >= JavaMinecraftVersion::V_26_4 {
+                player.try_send_client_packet(&CAddEntityMotion::new(
+                    entity.entity_id.into(),
+                    knockback,
+                ));
+            } else {
+                entity.add_velocity(knockback);
+            }
         } else {
-            entity.add_velocity(knockback);
+            // Vanilla `Entity.push(Vec3)` updates velocity and flags `velocity_dirty` so
+            // `EntityTracker` sends one coalesced motion packet at end of tick instead of
+            // flooding watchers on every overlapping blast.
+            entity.velocity.add(knockback);
+            entity
+                .velocity_dirty
+                .store(true, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -581,13 +1172,24 @@ impl<'a> Explosion<'a> {
         }
     }
 
+    #[cfg(test)]
     fn calculate_exposure(
         explosion_pos: &Vector3<f64>,
-        entity: &Entity,
+        entity: &crate::entity::Entity,
         blocks: &(impl BlockAccessor + ?Sized),
     ) -> f32 {
         let bbox = entity.bounding_box.load();
+        Self::calculate_exposure_with(explosion_pos, &bbox, |from, to| {
+            pumpkin_world::clip::has_collider_hit(blocks, from, to)
+        })
+    }
 
+    #[cfg(test)]
+    fn calculate_exposure_with(
+        explosion_pos: &Vector3<f64>,
+        bbox: &BoundingBox,
+        mut ray_blocked: impl FnMut(Vector3<f64>, Vector3<f64>) -> bool,
+    ) -> f32 {
         let step_x = 1.0 / ((bbox.max.x - bbox.min.x) * 2.0 + 1.0);
         let step_y = 1.0 / ((bbox.max.y - bbox.min.y) * 2.0 + 1.0);
         let step_z = 1.0 / ((bbox.max.z - bbox.min.z) * 2.0 + 1.0);
@@ -614,17 +1216,7 @@ impl<'a> Explosion<'a> {
 
                     let vec3d = Vector3::new(n + offset_x, o, p + offset_z);
 
-                    if pumpkin_world::clip::clip(
-                        blocks,
-                        &pumpkin_world::clip::ClipContext::new(
-                            vec3d,
-                            *explosion_pos,
-                            pumpkin_world::clip::ClipBlock::Collider,
-                            pumpkin_world::clip::ClipFluid::None,
-                        ),
-                    )
-                    .is_miss
-                    {
+                    if !ray_blocked(vec3d, *explosion_pos) {
                         visible_points += 1;
                     }
 
@@ -659,6 +1251,12 @@ impl<'a> Explosion<'a> {
         let Some(server) = world.server.upgrade() else {
             return Some(blocks);
         };
+        if !server
+            .plugin_manager
+            .has_handlers::<crate::plugin::api::events::entity::entity_explode::EntityExplodeEvent>(
+        ) {
+            return Some(blocks);
+        }
         let yield_rate = if self.power > 0.0 {
             1.0 / self.power
         } else {
@@ -685,6 +1283,12 @@ impl<'a> Explosion<'a> {
         let Some(server) = world.server.upgrade() else {
             return Some(blocks);
         };
+        if !server
+            .plugin_manager
+            .has_handlers::<crate::plugin::api::events::block::block_explode::BlockExplodeEvent>()
+        {
+            return Some(blocks);
+        }
         let center_pos = BlockPos::floored(self.pos.x, self.pos.y, self.pos.z);
         let yield_rate = if self.power > 0.0 {
             1.0 / self.power
@@ -703,10 +1307,27 @@ impl<'a> Explosion<'a> {
         (!event.cancelled).then_some(event.affected_blocks)
     }
 
-    fn trigger_blocks(&self, world: &Arc<World>, blocks: &[BlockPos]) {
+    fn trigger_blocks(
+        &self,
+        world: &Arc<World>,
+        blocks: &[BlockPos],
+        chunks: &mut ExplosionChunks<'_>,
+    ) {
+        // Sync once on entry in case `damage_entities` mutated blocks (e.g. crystal chain or plugin).
+        let mut check_rev = true;
         for pos in blocks {
-            // Vanilla `interactWithBlocks` reads the live state.
-            let block = world.get_block(pos);
+            // Vanilla `interactWithBlocks` reads the live state; reuse `chunks` while no prior
+            // block trigger modified any chunk revision.
+            let block = if check_rev {
+                check_rev = false;
+                if chunks.sync_with_world() {
+                    world.get_block(pos)
+                } else {
+                    chunks.get_block(pos)
+                }
+            } else {
+                chunks.get_block(pos)
+            };
             if let Some(pumpkin_block) = world.block_registry.get_pumpkin_block(block.id) {
                 pumpkin_block.explode(ExplodeArgs {
                     world,
@@ -714,6 +1335,7 @@ impl<'a> Explosion<'a> {
                     position: pos,
                     explosion: self,
                 });
+                check_rev = true;
             }
         }
     }
@@ -723,8 +1345,9 @@ impl<'a> Explosion<'a> {
         // Vanilla collects the positions before `hurtEntities`: a crystal set off by the damage
         // must not change which blocks this explosion breaks. `Keep` counts them too, for the packet.
         // Covers the rays (at most 1.74 × power long) and the entity search box (2 × power + 1).
-        let chunks = ExplosionChunks::around(world, self.pos, f64::from(self.power) * 2.0 + 2.0);
-        let candidate_blocks = self.get_blocks_to_destroy(world, &chunks);
+        let mut chunks =
+            ExplosionChunks::around(world, self.pos, f64::from(self.power) * 2.0 + 1.0);
+        let candidate_blocks = self.get_blocks_to_destroy(world, &mut chunks);
         let blocks = if self.source.is_some() {
             self.fire_entity_explode_event(world, candidate_blocks)?
         } else {
@@ -736,16 +1359,16 @@ impl<'a> Explosion<'a> {
             self.pos,
             &crate::world::game_event::GameEventContext::new(self.source, None),
         );
-        self.damage_entities(world, &chunks);
-        drop(chunks);
+        self.damage_entities(world, &mut chunks);
 
         let count = match self.block_interaction {
             BlockInteraction::Keep => blocks.len() as u32,
             BlockInteraction::TriggerBlock => {
-                self.trigger_blocks(world, &blocks);
+                self.trigger_blocks(world, &blocks, &mut chunks);
                 blocks.len() as u32
             }
             BlockInteraction::Destroy | BlockInteraction::DestroyWithDecay => {
+                drop(chunks);
                 let decay_drops = self.block_interaction == BlockInteraction::DestroyWithDecay;
                 let base_params = LootContextParameters {
                     explosion_radius: decay_drops.then_some(self.power),
@@ -757,6 +1380,7 @@ impl<'a> Explosion<'a> {
                     ..Default::default()
                 };
                 let mut drops: Vec<(BlockPos, ItemStack)> = Vec::new();
+                let has_players = !world.players.load().is_empty();
 
                 for pos in &blocks {
                     // Vanilla reads the live state: updates from earlier blocks may have broken or replaced this one.
@@ -815,7 +1439,9 @@ impl<'a> Explosion<'a> {
                     } else if matches!(removal, ExplosionRemoval::Default) {
                         world.set_block_state(pos, BlockStateId::AIR, BlockFlags::NOTIFY_ALL);
                     }
-                    world.close_container_screens_at(pos);
+                    if has_players {
+                        world.close_container_screens_at(pos);
+                    }
 
                     if let Some(pumpkin_block) = pumpkin_block {
                         pumpkin_block.explode(args);

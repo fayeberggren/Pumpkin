@@ -11,8 +11,27 @@ use crate::entity::EntityBase;
 use crate::world::World;
 use crate::world::explosion::Explosion;
 
+pub(super) const IMMUNE_BLOCK_RESISTANCE: f32 = 3_600_000.0;
+
+/// Static ray-cost strategy exposed by built-in calculators so the flat-grid ray march can
+/// avoid per-block virtual dispatch without losing parity for custom calculators.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub enum RayCostStrategy {
+    Default,
+    Simple {
+        explodes_blocks: bool,
+        immune_blocks: Option<&'static Tag>,
+    },
+}
+
 /// Defines how damage and block destruction are calculated for an explosion.
 pub trait ExplosionDamageCalculator: Send + Sync {
+    #[doc(hidden)]
+    fn ray_cost_strategy(&self) -> Option<RayCostStrategy> {
+        None
+    }
+
     /// Returns the block's explosion resistance. If None, the block is treated as air/empty.
     fn get_block_explosion_resistance(
         &self,
@@ -76,7 +95,11 @@ pub trait ExplosionDamageCalculator: Send + Sync {
 /// Default explosion damage calculator implementing vanilla standard explosion rules.
 pub struct DefaultExplosionDamageCalculator;
 
-impl ExplosionDamageCalculator for DefaultExplosionDamageCalculator {}
+impl ExplosionDamageCalculator for DefaultExplosionDamageCalculator {
+    fn ray_cost_strategy(&self) -> Option<RayCostStrategy> {
+        Some(RayCostStrategy::Default)
+    }
+}
 
 /// A configurable explosion damage calculator (e.g. for wind charges, mace wind bursts).
 pub struct SimpleExplosionDamageCalculator {
@@ -104,6 +127,13 @@ impl SimpleExplosionDamageCalculator {
 }
 
 impl ExplosionDamageCalculator for SimpleExplosionDamageCalculator {
+    fn ray_cost_strategy(&self) -> Option<RayCostStrategy> {
+        Some(RayCostStrategy::Simple {
+            explodes_blocks: self.explodes_blocks,
+            immune_blocks: self.immune_blocks,
+        })
+    }
+
     fn get_block_explosion_resistance(
         &self,
         _explosion: &Explosion,
@@ -113,7 +143,7 @@ impl ExplosionDamageCalculator for SimpleExplosionDamageCalculator {
         fluid: &pumpkin_data::fluid::FluidState,
     ) -> Option<f32> {
         if let Some(immune_tag) = self.immune_blocks {
-            return block.has_tag(immune_tag).then_some(3_600_000.0);
+            return block.has_tag(immune_tag).then_some(IMMUNE_BLOCK_RESISTANCE);
         }
         if block.default_state.is_air() && fluid.is_empty {
             None
